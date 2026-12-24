@@ -1,0 +1,6 @@
+# 이 저장소의 Rust 버전. rustup이 처음 cargo를 부를 때 이 버전을 받아 쓴다.
+# 올릴 때: 버전을 바꾸고 scripts/check.ps1이 통과하는지 본다. 쓰는 쪽이 필요한 최소 버전은 Cargo.toml의 rust-version이다.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

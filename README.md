@@ -1,1 +1,168 @@
-# rust-host
+# host
+
+앱 하나의 시작부터 끝까지를 맡는 Rust 라이브러리다. .NET Generic Host(`Microsoft.Extensions.Hosting`)의 수명 모델을 tokio 위에 옮겼다.
+
+- **설정**: 기본값, JSON 파일, 환경 변수, 명령줄을 층층이 읽고 타입 있는 옵션으로 검증한다. 틀리면 시작하지 않는다.
+- **로깅**: 설정에서 `tracing` 구독자를 켠다.
+- **서비스**: 등록한 순서대로 시작하고 역순으로 멈춘다. 서비스마다 실패 정책과 멈춤 마감을 정할 수 있다.
+- **종료**: Ctrl+C, SIGTERM, Windows 콘솔 닫기에 유예를 두고 정상 종료한다.
+
+HTTP 같은 전송과 앱의 도메인은 모른다. 웹 서버도, 큐 수신기도, 한 번 돌고 끝나는 배치도 같은 서비스로 등록한다.
+
+## 설치
+
+crates.io에는 없다. git 태그로 받는다. crates.io의 `host`는 다른 crate다.
+
+```toml
+[dependencies]
+host = { git = "https://github.com/ifiers/rust-host", tag = "v0.1.0" }
+```
+
+Rust 1.100 이상이 필요하다. `Cargo.lock`을 커밋하면 태그가 가리키는 커밋이 고정된다.
+
+## 예
+
+1초마다 기록을 남기고, 종료 신호를 받으면 멈추는 앱이다. `serde`(`derive`), `tokio`(`macros`, `rt-multi-thread`, `time`), `tracing`을 함께 쓴다.
+
+```rust
+use std::process::ExitCode;
+use std::time::Duration;
+
+use host::{Host, HostError, Options};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TickOptions {
+    interval_ms: u64,
+}
+
+impl Default for TickOptions {
+    fn default() -> Self {
+        Self { interval_ms: 1000 }
+    }
+}
+
+impl Options for TickOptions {
+    const SECTION: &'static str = "tick";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.interval_ms == 0 {
+            return Err("interval_ms must be at least 1".into());
+        }
+        Ok(())
+    }
+}
+
+fn build() -> Result<Host, HostError> {
+    Host::builder("ticker")
+        .args(std::env::args().skip(1))
+        .configure_services(|cx, services| {
+            let options: TickOptions = cx.options()?;
+            let interval = Duration::from_millis(options.interval_ms);
+            services.add(host::background("ticker", move |stopping| async move {
+                while !stopping.is_cancelled() {
+                    tracing::info!("tick");
+                    tokio::select! {
+                        () = stopping.cancelled() => {}
+                        () = tokio::time::sleep(interval) => {}
+                    }
+                }
+                Ok(())
+            }));
+            Ok(())
+        })
+        .build()
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let host = match build() {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(error.exit_code());
+        }
+    };
+    let lifetime = host.lifetime();
+    match host.run().await {
+        Ok(()) => ExitCode::from(lifetime.exit_code()),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+```
+
+```console
+$ ticker --tick.interval_ms=200 --logging.level=debug
+$ APP__TICK__INTERVAL_MS=200 ticker
+$ ticker --tick.interval_ms=0
+error: bad options in section `tick`: interval_ms must be at least 1
+```
+
+`start`와 `stop`을 따로 정해야 하는 서비스는 `HostedService` 트레이트를 구현한다. 자세한 약속은 `cargo doc --open`으로 본다.
+
+## 설정
+
+뒤의 것이 앞의 것을 이긴다.
+
+1. `.default_value("섹션.키", "값")`
+2. `appsettings.json`
+3. `appsettings.<환경>.json`
+4. 환경 변수 `APP__섹션__키`
+5. 명령줄 `--섹션.키=값`
+
+- 파일은 없어도 된다. 현재 폴더에서 찾고, `.content_root(폴더)`로 바꾼다.
+- 환경 이름은 `--environment=이름`이나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다.
+- 환경 변수의 머리 `APP`은 `.env_prefix("이름")`으로 바꾼다.
+- 비밀값은 파일 대신 환경 변수로 준다.
+
+호스트가 스스로 읽는 키는 둘이다.
+
+| 키 | 기본값 | 뜻 |
+|---|---|---|
+| `host.shutdown_timeout_secs` | `10` | 멈춤 전체의 유예(초, 1~300) |
+| `logging.level` | `info` | `tracing_subscriber`의 `EnvFilter` 지시문 |
+
+기록은 표준 출력으로 나간다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.
+
+## 종료 코드
+
+호스트는 프로세스를 직접 끝내지 않는다. 위의 예처럼 `main`이 아래 값으로 끝낸다.
+
+| 코드 | 언제 | 어디서 |
+|---|---|---|
+| 0 | 종료 신호나 `stop_application()`으로 멈춤 | `Lifetime::exit_code()` |
+| 1 | 등록 단계나 서비스의 시작이 실패했거나, 서비스가 띄운 일이 실패함 | `HostError::exit_code()` |
+| 2 | 설정이나 옵션이 틀려 시작하지 않음 | `HostError::exit_code()` |
+| 앱이 정한 코드 | `stop_with(까닭, 코드)`로 멈춤. 1·2와 겹치지 않게 64 이상을 권한다 | `Lifetime::exit_code()` |
+
+- 서비스의 `stop`이 `Err`를 돌려주거나 유예 안에 끝나지 않은 것은 `warn`으로만 남고 종료 코드를 바꾸지 않는다.
+- `run`이 돌아온 뒤에도 tokio 런타임은 `spawn_blocking`으로 띄운 일(`tokio::io::stdin()`의 읽기 포함)이 끝나기를 기다린다. 그런 일이 있는 앱은 런타임을 직접 만들고 `Runtime::shutdown_timeout`으로 끝낸다.
+
+이 버전에서 알려진 문제는 [CHANGELOG](CHANGELOG.md)에 있다.
+
+## 버전 규칙
+
+- [Cargo SemVer 호환 지침](https://doc.rust-lang.org/cargo/reference/semver.html)을 따른다. 1.0 전에는 깨는 변경이 MINOR, 나머지가 PATCH다.
+- 공개된 이름과 시그니처뿐 아니라 설정 키, 종료 코드, 기록 줄도 계약으로 본다.
+- `rust-version`이나 `[dependencies]`를 바꾸면 새 버전을 낸다. 시험에만 쓰는 의존(`[dev-dependencies]`)은 아니다.
+- 태그는 `v<MAJOR>.<MINOR>.<PATCH>`다. main에 병합한 뒤에만 달고, 단 태그는 옮기거나 지우지 않는다. 틀렸으면 다음 버전을 낸다.
+- 바뀐 것은 [CHANGELOG](CHANGELOG.md)에 적고, 깨는 변경에는 옮기는 법을 적는다.
+
+내는 순서: `Cargo.toml`의 `version`을 올리고(`cargo check`로 `Cargo.lock`도 맞춰 함께 커밋) CHANGELOG를 쓴 PR을 병합 → main에서 `scripts/check.ps1 -Tag v<버전>` 통과 → 그 태그를 달고 push.
+
+## 개발
+
+Rust는 [rustup](https://rustup.rs)으로 깐다. 버전은 `rust-toolchain.toml`이 정한다.
+
+```console
+# Windows
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
+# Linux, macOS (PowerShell 7)
+pwsh scripts/check.ps1
+```
+
+버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.

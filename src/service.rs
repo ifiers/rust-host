@@ -1,0 +1,275 @@
+//! 호스티드 서비스(.NET `IHostedService`·`BackgroundService`).
+
+use std::future::Future;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::lifetime::Lifetime;
+use crate::{BoxError, BoxFuture};
+
+/// 호스트가 시작하고 멈추는 것. 백그라운드 워커, 한 번 돌고 끝나는 배치, 앱이 더하는 수신기(전송
+/// 어댑터)가 모두 이것이다.
+///
+/// - `start`는 준비될 때까지 기다렸다 돌아온다(읽기 모델 만들기, 연결 열기). 오래 도는 일은
+///   [`StartContext::spawn`]으로 띄운다. `Err`면 호스트가 시작을 멈추고 이미 시작한 것을 역순으로 멈춘다.
+/// - `stop`은 새 일을 받지 않고 진행 중인 일을 마친다. [`StopContext::deadline`]이 취소되면(전체
+///   유예나 이 서비스의 멈춤 마감이 다 됨) 서두른다. 시작 중에 종료 신호가 오면 `start`가 끝나지
+///   않은 채 `stop`이 불린다: 시작 중 무엇을 잡았든(또는 아무것도 안 잡았어도) 견디게 짠다.
+pub trait HostedService: Send + 'static {
+    /// 기록에 쓰는 이름.
+    fn name(&self) -> &str;
+
+    /// 시작한다.
+    fn start<'a>(&'a mut self, cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>>;
+
+    /// 멈춘다. `Err`는 `warn`으로 남기기만 하고 `run`의 결과와 종료 코드를 바꾸지 않는다.
+    fn stop<'a>(&'a mut self, cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>>;
+}
+
+/// 서비스가 띄운 일이 실패(`Err`·panic)했을 때 호스트가 할 일(.NET
+/// `BackgroundServiceExceptionBehavior`). 서비스마다 정한다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnFailure {
+    /// 호스트를 멈춘다(기본). `run`은 `Err`를 돌려준다.
+    #[default]
+    StopHost,
+    /// 기록만 하고 계속 돈다.
+    Ignore,
+}
+
+/// 서비스 하나의 등록 선택. `OnFailure`에서 바로 만들 수도 있다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServiceOptions {
+    /// 띄운 일이 실패했을 때.
+    pub on_failure: OnFailure,
+    /// 이 서비스의 멈춤 마감. 넘으면 이 서비스의 `deadline`을 취소하고 조금(1초) 더 기다린 뒤
+    /// 기록하고 다음 서비스로 간다. 없으면 전체 유예(`host.shutdown_timeout_secs`)만 걸린다.
+    ///
+    /// 묶는 것은 `stop` 호출뿐이다. 서비스가 [`StartContext::spawn`]으로 띄운 일은 호스트가 마지막에
+    /// 전체 유예 안에서 기다린다. 띄운 일도 빨리 끝나야 하면 `stop`이 그 일을 끝내고 기다린다.
+    pub stop_timeout: Option<Duration>,
+}
+
+impl ServiceOptions {
+    /// 실패 정책.
+    #[must_use]
+    pub fn on_failure(mut self, on_failure: OnFailure) -> Self {
+        self.on_failure = on_failure;
+        self
+    }
+
+    /// 멈춤 마감.
+    #[must_use]
+    pub fn stop_timeout(mut self, limit: Duration) -> Self {
+        self.stop_timeout = Some(limit);
+        self
+    }
+}
+
+impl From<OnFailure> for ServiceOptions {
+    fn from(on_failure: OnFailure) -> Self {
+        Self::default().on_failure(on_failure)
+    }
+}
+
+pub(crate) struct Entry {
+    pub(crate) service: Box<dyn HostedService>,
+    pub(crate) on_failure: OnFailure,
+    pub(crate) stop_timeout: Option<Duration>,
+}
+
+/// 등록한 서비스 목록. 등록 순서가 시작 순서이고, 멈춤은 역순이다.
+#[derive(Default)]
+pub struct Services {
+    pub(crate) entries: Vec<Entry>,
+}
+
+impl Services {
+    /// 서비스를 등록한다(실패 정책 `StopHost`).
+    pub fn add(&mut self, service: impl HostedService) -> &mut Self {
+        self.add_with(service, OnFailure::StopHost)
+    }
+
+    /// 실패 정책·멈춤 마감을 정해 등록한다.
+    pub fn add_with(
+        &mut self,
+        service: impl HostedService,
+        options: impl Into<ServiceOptions>,
+    ) -> &mut Self {
+        let options = options.into();
+        self.entries.push(Entry {
+            service: Box::new(service),
+            on_failure: options.on_failure,
+            stop_timeout: options.stop_timeout,
+        });
+        self
+    }
+
+    /// 등록한 수.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 비었나.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+pub(crate) struct Failure {
+    pub(crate) service: String,
+    pub(crate) task: String,
+    pub(crate) error: BoxError,
+    pub(crate) on_failure: OnFailure,
+}
+
+/// `start`가 받는 것.
+pub struct StartContext {
+    pub(crate) service: String,
+    pub(crate) stopping: CancellationToken,
+    pub(crate) tracker: TaskTracker,
+    pub(crate) failures: mpsc::UnboundedSender<Failure>,
+    pub(crate) on_failure: OnFailure,
+    pub(crate) lifetime: Lifetime,
+}
+
+impl StartContext {
+    /// 이 서비스의 멈춤 토큰(호스트 토큰의 자식). 호스트가 멈추기 시작하면 취소된다.
+    pub fn stopping(&self) -> CancellationToken {
+        self.stopping.clone()
+    }
+
+    /// 앱을 멈추게 할 손잡이.
+    pub fn lifetime(&self) -> Lifetime {
+        self.lifetime.clone()
+    }
+
+    /// 오래 도는 일을 띄운다. `Err`를 내거나 panic하면 이 서비스의 실패 정책대로 한다(panic 글이
+    /// 실패에 실린다). 호스트는 멈출 때 띄운 일이 모두 끝나기를(유예 안에서) 기다린다.
+    /// 돌려준 손잡이를 `abort`하면 그 일 자체가 멈춘다(실패로 치지 않는다).
+    pub fn spawn<F>(&self, task: &str, future: F) -> JoinHandle<()>
+    where
+        F: Future<Output = Result<(), BoxError>> + Send + 'static,
+    {
+        // panic을 `JoinError`로 받으려고 일을 따로 띄운다. 바깥 일이 버려지면(abort) 안쪽도 멈춘다.
+        let inner = AbortOnDrop(tokio::spawn(future));
+        let failures = self.failures.clone();
+        let service = self.service.clone();
+        let task = task.to_owned();
+        let on_failure = self.on_failure;
+        self.tracker.spawn(async move {
+            let mut inner = inner;
+            let error = match (&mut inner.0).await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error,
+                Err(join) if join.is_panic() => {
+                    format!("panicked: {}", panic_message(join.into_panic())).into()
+                }
+                Err(_) => return, // 런타임이 버렸다(멈추는 중)
+            };
+            let _ = failures.send(Failure {
+                service,
+                task,
+                error,
+                on_failure,
+            });
+        })
+    }
+}
+
+/// 버려지면 안쪽 일을 멈춘다.
+struct AbortOnDrop(JoinHandle<Result<(), BoxError>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// panic 값에서 글을 꺼낸다(`panic!`은 `&str`이나 `String`을 싣는다).
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-text panic value".to_owned())
+}
+
+/// `stop`이 받는 것.
+pub struct StopContext {
+    pub(crate) deadline: CancellationToken,
+}
+
+impl StopContext {
+    /// 전체 유예나 이 서비스의 멈춤 마감([`ServiceOptions::stop_timeout`])이 다 되면 취소된다.
+    /// 그 뒤에는 기다리지 말고 끝낸다. 이 서비스에만 걸린 것일 수 있으니 다른 서비스의 일을 버리는
+    /// 신호로 쓰지 않는다.
+    pub fn deadline(&self) -> CancellationToken {
+        self.deadline.clone()
+    }
+}
+
+/// 백그라운드 워커(.NET `BackgroundService`). [`background`]로 만든다.
+pub struct Background<F> {
+    name: String,
+    run: Option<F>,
+    task: Option<JoinHandle<()>>,
+}
+
+/// 멈춤 토큰을 받는 비동기 함수 하나를 서비스로 만든다.
+///
+/// ```ignore
+/// services.add(host::background("outbox-pump", |stopping| async move {
+///     while !stopping.is_cancelled() { pump_once().await?; }
+///     Ok(())
+/// }));
+/// ```
+pub fn background<F, Fut>(name: &str, run: F) -> Background<F>
+where
+    F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+{
+    Background {
+        name: name.to_owned(),
+        run: Some(run),
+        task: None,
+    }
+}
+
+impl<F, Fut> HostedService for Background<F>
+where
+    F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn start<'a>(&'a mut self, cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async move {
+            let run = self.run.take().ok_or("background service started twice")?;
+            let stopping = cx.stopping();
+            self.task = Some(cx.spawn(&self.name, run(stopping)));
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a mut self, cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async move {
+            let Some(task) = self.task.take() else {
+                return Ok(());
+            };
+            // 멈춤 토큰은 호스트가 이미 취소했다. 일이 끝나기를 유예 안에서 기다린다.
+            let deadline = cx.deadline();
+            tokio::select! {
+                _ = task => Ok(()),
+                () = deadline.cancelled() => Err("did not stop before the deadline".into()),
+            }
+        })
+    }
+}

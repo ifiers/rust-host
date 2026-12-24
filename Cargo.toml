@@ -1,0 +1,36 @@
+[package]
+name = "host"
+description = "앱 수명 호스트(.NET Generic Host 대응, ADR 0004): 설정 계층, 로깅, 호스티드 서비스의 시작·역순 멈춤, 종료 신호"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# 전송·도메인·미디에이터를 모르는 수명 틀이라는 표시. tests/architecture.rs가 본다.
+[package.metadata.architecture]
+layer = "host"
+
+# 이 crate가 스스로 작업 공간의 뿌리다. 다른 작업 공간의 폴더 안에 클론해도 빌드된다.
+[workspace]
+
+[dependencies]
+config = { version = "0.15.27", default-features = false, features = ["json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["macros", "rt", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unwrap_used = "warn"

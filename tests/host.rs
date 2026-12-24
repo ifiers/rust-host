@@ -1,0 +1,995 @@
+//! 호스트 시험: 시작·역순 멈춤, 유예, 실패 정책, 설정 계층, 잘못된 옵션이면 시작 거부.
+//!
+//! 시간은 tokio 시계 멈춤(`start_paused`)으로 돌려 유예 시험이 실제로 기다리지 않는다.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use host::{
+    BoxError, BoxFuture, Host, HostError, HostedService, OnFailure, Options, ServiceOptions,
+    StartContext, StopContext, background,
+};
+use serde::Deserialize;
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn push(&self, line: impl Into<String>) {
+        self.0.lock().expect("lock").push(line.into());
+    }
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().expect("lock").clone()
+    }
+}
+
+/// 시작·멈춤을 적는 서비스. `fail_start`면 시작에 실패하고, `stop_takes`만큼 멈춤에 걸린다.
+struct Probe {
+    name: &'static str,
+    log: Log,
+    fail_start: bool,
+    stop_takes: Option<Duration>,
+}
+
+impl Probe {
+    fn new(name: &'static str, log: &Log) -> Self {
+        Self {
+            name,
+            log: log.clone(),
+            fail_start: false,
+            stop_takes: None,
+        }
+    }
+}
+
+impl HostedService for Probe {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn start<'a>(&'a mut self, _cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async move {
+            if self.fail_start {
+                self.log.push(format!("start {} failed", self.name));
+                return Err("port in use".into());
+            }
+            self.log.push(format!("start {}", self.name));
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a mut self, cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async move {
+            if let Some(takes) = self.stop_takes {
+                let deadline = cx.deadline();
+                tokio::select! {
+                    () = tokio::time::sleep(takes) => {}
+                    () = deadline.cancelled() => {
+                        self.log.push(format!("stop {} cut by deadline", self.name));
+                        return Ok(());
+                    }
+                }
+            }
+            self.log.push(format!("stop {}", self.name));
+            Ok(())
+        })
+    }
+}
+
+/// 시험 하나마다 비어 있는 설정 폴더(`target/tmp` 아래).
+fn empty_root(name: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("host-{name}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("test dir");
+    root
+}
+
+fn builder(name: &str) -> host::HostBuilder {
+    Host::builder("test")
+        .content_root(empty_root(name))
+        .env_vars(Vec::<(String, String)>::new())
+        .logging(false)
+}
+
+#[tokio::test(start_paused = true)]
+async fn services_start_in_order_and_stop_in_reverse() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("order")
+        .configure_services(move |_, services| {
+            services
+                .add(Probe::new("a", &l))
+                .add(Probe::new("b", &l))
+                .add(Probe::new("c", &l));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(
+        log.lines(),
+        [
+            "start a", "start b", "start c", "stop c", "stop b", "stop a"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_stops_the_started_ones_in_reverse_and_skips_the_rest() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("start-fails")
+        .configure_services(move |_, services| {
+            let mut broken = Probe::new("b", &l);
+            broken.fail_start = true;
+            services
+                .add(Probe::new("a", &l))
+                .add(broken)
+                .add(Probe::new("c", &l));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let result = host.run_until(std::future::pending()).await;
+
+    assert!(
+        matches!(&result, Err(HostError::Start { service, .. }) if service == "b"),
+        "{result:?}"
+    );
+    assert_eq!(log.lines(), ["start a", "start b failed", "stop a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_slow_stops_within_the_grace() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("grace-ok")
+        .default_value("host.shutdown_timeout_secs", "5")
+        .configure_services(move |_, services| {
+            let mut slow = Probe::new("slow", &l);
+            slow.stop_takes = Some(Duration::from_secs(2));
+            services.add(slow);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(log.lines(), ["start slow", "stop slow"]);
+    assert_eq!(started.elapsed().as_secs(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_gives_up_after_the_grace_and_tells_the_service() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("grace-cut")
+        .default_value("host.shutdown_timeout_secs", "3")
+        .configure_services(move |_, services| {
+            let mut stuck = Probe::new("stuck", &l);
+            stuck.stop_takes = Some(Duration::from_secs(3600));
+            services.add(stuck);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 3, "returned at the grace");
+    assert_eq!(log.lines(), ["start stuck", "stop stuck cut by deadline"]);
+}
+
+/// 서두르라는 신호(`deadline`)도 듣지 않는 서비스: 유예 + 1초 뒤에 기다리지 않고 돌아온다.
+struct Deaf;
+
+impl HostedService for Deaf {
+    fn name(&self) -> &str {
+        "deaf"
+    }
+
+    fn start<'a>(&'a mut self, _cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn stop<'a>(&'a mut self, _cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_deaf_to_the_deadline_is_abandoned_shortly_after_the_grace() {
+    let host = builder("deaf")
+        .default_value("host.shutdown_timeout_secs", "3")
+        .configure_services(|_, services| {
+            services.add(Deaf);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 4, "grace + 1s to hurry");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_worker_with_stop_host_stops_the_host() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("fail-stop")
+        .configure_services(move |_, services| {
+            services.add(Probe::new("web", &l));
+            services.add(background("pump", |_stopping| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err::<(), BoxError>("db gone".into())
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    // 종료 신호는 오지 않는다: 실패만으로 멈춰야 한다.
+    let result = host.run_until(std::future::pending()).await;
+
+    assert!(
+        matches!(&result, Err(HostError::ServiceFailed { service, error, .. }) if service == "pump" && error.to_string().contains("db gone")),
+        "{result:?}"
+    );
+    assert_eq!(log.lines(), ["start web", "stop web"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_worker_counts_as_a_failure() {
+    let host = builder("panic")
+        .configure_services(|_, services| {
+            services.add(background("boom", |_stopping| async {
+                tokio::task::yield_now().await;
+                panic!("worker bug");
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let result = host.run_until(std::future::pending()).await;
+
+    assert!(
+        matches!(&result, Err(HostError::ServiceFailed { error, .. }) if error.to_string().contains("panicked: worker bug")),
+        "the failure carries the panic message: {result:?}"
+    );
+}
+
+/// 버려지면 알린다.
+struct TellOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for TellOnDrop {
+    fn drop(&mut self) {
+        if let Some(tell) = self.0.take() {
+            let _ = tell.send(());
+        }
+    }
+}
+
+/// 띄운 일의 손잡이를 바로 abort한다.
+struct AbortsItsTask(Option<TellOnDrop>);
+
+impl HostedService for AbortsItsTask {
+    fn name(&self) -> &str {
+        "aborts"
+    }
+
+    fn start<'a>(&'a mut self, cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        let guard = self.0.take();
+        Box::pin(async move {
+            let handle = cx.spawn("forever", async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+                Ok(())
+            });
+            handle.abort();
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a mut self, _cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborting_a_spawned_handle_stops_the_task_itself() {
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let host = builder("abort")
+        .configure_services(move |_, services| {
+            services.add(AbortsItsTask(Some(TellOnDrop(Some(dropped_tx)))));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let run = tokio::spawn(host.run_until(async move {
+        let _ = stop_rx.await;
+    }));
+
+    let dropped = tokio::time::timeout(Duration::from_secs(1), dropped_rx).await;
+
+    assert!(
+        matches!(dropped, Ok(Ok(()))),
+        "the aborted task's future was dropped: {dropped:?}"
+    );
+    let _ = stop_tx.send(());
+    run.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ignored_failure_keeps_the_host_running_until_shutdown() {
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let host = builder("fail-ignore")
+        .configure_services(|_, services| {
+            services.add_with(
+                background("extra", |_stopping| async {
+                    Err::<(), BoxError>("not important".into())
+                }),
+                OnFailure::Ignore,
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let run = tokio::spawn(host.run_until(async {
+        let _ = stop_rx.await;
+    }));
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !run.is_finished(),
+        "host kept running after an ignored failure"
+    );
+    stop_tx.send(()).unwrap();
+
+    assert!(run.await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_workers_see_the_stopping_token() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("token")
+        .configure_services(move |_, services| {
+            services.add(background("loop", move |stopping| async move {
+                stopping.cancelled().await;
+                l.push("worker saw stopping");
+                Ok(())
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(log.lines(), ["worker saw stopping"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_application_stops_like_a_signal() {
+    let host = builder("lifetime").build().unwrap();
+    let lifetime = host.lifetime();
+    let run = tokio::spawn(host.run_until(std::future::pending()));
+
+    lifetime.stop_application();
+
+    assert!(run.await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_app_can_stop_with_a_reason_and_an_exit_code() {
+    // 첫 요청이 이긴다: 다시 띄우기(76)를 요청한 뒤 들어온 멈춤 요청은 종료 코드를 바꾸지 않는다.
+    let host = builder("exit-code").build().unwrap();
+    let lifetime = host.lifetime();
+    assert_eq!(lifetime.exit_code(), 0, "no stop requested yet");
+    let run = tokio::spawn(host.run_until(std::future::pending()));
+
+    lifetime.stop_with("restart requested", 76);
+    lifetime.stop_application();
+
+    assert!(run.await.unwrap().is_ok());
+    assert_eq!(lifetime.exit_code(), 76);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_request_after_a_signal_does_not_change_the_exit_code() {
+    // 신호로 멈추는 중에 일이 끝난 워커가 `stop_with`를 불러도 종료 코드는 0이다.
+    let host = builder("signal-then-request")
+        .configure_services(|_, services| {
+            services.add(background("worker", |stopping| async move {
+                stopping.cancelled().await;
+                Ok(())
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let lifetime = host.lifetime();
+    let late = lifetime.clone();
+
+    host.run_until(async {}).await.unwrap();
+    late.stop_with("worker done", 76);
+
+    assert_eq!(lifetime.exit_code(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_over_its_own_stop_deadline_is_left_and_the_next_one_stops() {
+    // 등록 a → deaf(마감 2초). 멈춤은 역순이라 deaf가 먼저다. deaf가 마감(2초)과 서두를 시간(1초)을
+    // 넘기면 기록하고 a로 넘어간다. 전체 유예(30초)까지 기다리지 않는다.
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("own-deadline")
+        .default_value("host.shutdown_timeout_secs", "30")
+        .configure_services(move |_, services| {
+            services.add(Probe::new("a", &l));
+            services.add_with(
+                Deaf,
+                ServiceOptions::default().stop_timeout(Duration::from_secs(2)),
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 3, "own deadline + hurry");
+    assert_eq!(log.lines(), ["start a", "stop a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_stop_deadline_tells_that_service_to_hurry() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("own-deadline-hurry")
+        .default_value("host.shutdown_timeout_secs", "30")
+        .configure_services(move |_, services| {
+            let mut slow = Probe::new("slow", &l);
+            slow.stop_takes = Some(Duration::from_secs(3600));
+            services.add_with(
+                slow,
+                ServiceOptions::from(OnFailure::Ignore).stop_timeout(Duration::from_secs(2)),
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(started.elapsed().as_secs(), 2);
+    assert_eq!(log.lines(), ["start slow", "stop slow cut by deadline"]);
+}
+
+// ---- 설정 ----
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+struct Sample {
+    name: String,
+    port: u16,
+    from_file: String,
+    from_env_file: String,
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            name: "serde-default".into(),
+            port: 1,
+            from_file: String::new(),
+            from_env_file: String::new(),
+        }
+    }
+}
+
+impl Options for Sample {
+    const SECTION: &'static str = "sample";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("port must not be 0".into());
+        }
+        Ok(())
+    }
+}
+
+fn read_sample(
+    root: PathBuf,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<(Sample, String), HostError> {
+    let seen = Arc::new(Mutex::new(None));
+    let s = seen.clone();
+    Host::builder("test")
+        .content_root(root)
+        .env_vars(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+        .logging(false)
+        .args(args.iter().copied())
+        .default_value("sample.name", "builder-default")
+        .configure_services(move |cx, _| {
+            let sample: Sample = cx.options()?;
+            *s.lock().expect("lock") = Some((sample, cx.environment().name().to_owned()));
+            Ok(())
+        })
+        .build()?;
+    let value = seen.lock().expect("lock").take().expect("configure ran");
+    Ok(value)
+}
+
+#[test]
+fn well_known_environment_names_are_spelled_like_their_files() {
+    // 파일 이름은 `appsettings.Development.json`이다. 대소문자를 가리는 파일 시스템(Linux)에서도
+    // 소문자로 준 환경 이름이 그 파일을 찾게 이름을 맞춘다.
+    for (given, expected) in [
+        ("development", "Development"),
+        ("STAGING", "Staging"),
+        ("production", "Production"),
+        ("qa", "qa"),
+    ] {
+        let flag = format!("--environment={given}");
+        let (_, environment) = read_sample(empty_root("env-name"), &[], &[&flag]).unwrap();
+        assert_eq!(environment, expected, "{given}");
+    }
+}
+
+#[test]
+fn layers_apply_in_order_default_file_environment_file_env_vars_command_line() {
+    let root = empty_root("layers");
+    std::fs::write(
+        root.join("appsettings.json"),
+        r#"{ "sample": { "name": "file", "port": 10, "from_file": "yes" } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("appsettings.Development.json"),
+        r#"{ "sample": { "name": "env-file", "port": 20, "from_env_file": "yes" } }"#,
+    )
+    .unwrap();
+
+    // 기본값만
+    let (only_default, environment) = read_sample(empty_root("layers-none"), &[], &[]).unwrap();
+    assert_eq!(only_default.name, "builder-default");
+    assert_eq!(environment, "Production");
+
+    // 파일 → 환경별 파일(환경 이름은 APP_ENVIRONMENT) → 환경 변수 → 명령줄
+    let env = [
+        ("APP_ENVIRONMENT", "Development"),
+        ("APP__SAMPLE__PORT", "30"),
+        ("APP__SAMPLE__NAME", "env-var"),
+    ];
+    let (layered, environment) = read_sample(
+        root.clone(),
+        &env,
+        &["--sample.name=cli", "--sample.port", "40"],
+    )
+    .unwrap();
+    assert_eq!(environment, "Development");
+    assert_eq!(
+        layered,
+        Sample {
+            name: "cli".into(),
+            port: 40,
+            from_file: "yes".into(),
+            from_env_file: "yes".into(),
+        }
+    );
+
+    // 명령줄이 없으면 환경 변수가 이긴다
+    let (env_wins, _) = read_sample(root.clone(), &env, &[]).unwrap();
+    assert_eq!((env_wins.name.as_str(), env_wins.port), ("env-var", 30));
+
+    // 환경 이름이 다르면 환경별 파일은 읽지 않는다
+    let (production, _) = read_sample(root, &[], &["--environment=Production"]).unwrap();
+    assert_eq!((production.name.as_str(), production.port), ("file", 10));
+    assert_eq!(production.from_env_file, "");
+}
+
+#[test]
+fn the_environment_variable_is_found_in_any_case_like_the_settings() {
+    for name in ["APP_ENVIRONMENT", "app_environment", "App_Environment"] {
+        let (_, environment) =
+            read_sample(empty_root("env-case"), &[(name, "Staging")], &[]).unwrap();
+        assert_eq!(environment, "Staging", "{name}");
+    }
+}
+
+#[test]
+fn of_names_that_differ_only_in_case_the_upper_case_one_wins() {
+    // Linux에서는 둘 다 있을 수 있다. 해시 순서에 맡기면 실행마다 달라지므로 여러 번 본다.
+    for _ in 0..32 {
+        let (sample, environment) = read_sample(
+            empty_root("env-case-twice"),
+            &[
+                ("app_environment", "Development"),
+                ("APP_ENVIRONMENT", "Staging"),
+                ("app__sample__port", "1"),
+                ("APP__SAMPLE__PORT", "2"),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!((environment.as_str(), sample.port), ("Staging", 2));
+    }
+}
+
+#[test]
+fn invalid_options_refuse_to_start_with_exit_code_2() {
+    let root = empty_root("invalid");
+
+    let zero = read_sample(root.clone(), &[], &["--sample.port=0"]).unwrap_err();
+    let not_a_number = read_sample(root.clone(), &[], &["--sample.port=lots"]).unwrap_err();
+    let unknown_key = read_sample(root.clone(), &[], &["--sample.colour=red"]).unwrap_err();
+    let stray = read_sample(root.clone(), &[], &["oops"]).unwrap_err();
+    let bad_grace = Host::builder("test")
+        .content_root(root)
+        .env_vars(Vec::<(String, String)>::new())
+        .logging(false)
+        .args(["--host.shutdown_timeout_secs=0"])
+        .build()
+        .err()
+        .unwrap();
+
+    for error in [&zero, &not_a_number, &unknown_key, &stray, &bad_grace] {
+        assert_eq!(error.exit_code(), 2, "{error}");
+    }
+    assert!(zero.to_string().contains("port must not be 0"), "{zero}");
+    assert!(matches!(
+        unknown_key,
+        HostError::Options {
+            section: "sample",
+            ..
+        }
+    ));
+}
+
+type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
+
+/// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.
+struct Custom {
+    name: &'static str,
+    log: Log,
+    start: StartFn,
+}
+
+impl Custom {
+    fn new(
+        name: &'static str,
+        log: &Log,
+        start: impl FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            name,
+            log: log.clone(),
+            start: Box::new(start),
+        }
+    }
+
+    /// 시작이 끝나지 않는다(긴 마이그레이션, 원격 준비).
+    fn slow(name: &'static str, log: &Log) -> Self {
+        Self::new(name, log, |_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(())
+            })
+        })
+    }
+}
+
+impl HostedService for Custom {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn start<'a>(&'a mut self, cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        self.log.push(format!("start {}", self.name));
+        (self.start)(cx)
+    }
+
+    fn stop<'a>(&'a mut self, _cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        self.log.push(format!("stop {}", self.name));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_signal_during_a_slow_start_stops_without_waiting_for_it() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("signal-in-start")
+        .configure_services(move |_, services| {
+            services
+                .add(Probe::new("a", &l))
+                .add(Custom::slow("slow", &l))
+                .add(Probe::new("c", &l));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        host.run_until(tokio::time::sleep(Duration::from_secs(1))),
+    )
+    .await
+    .expect("the signal is heard while a service is still starting");
+
+    assert!(result.is_ok(), "{result:?}");
+    // 시작을 마치지 못한 서비스도 멈춘다(시작 중 잡은 것을 놓게). 뒤의 서비스는 시작하지 않는다.
+    assert_eq!(
+        log.lines(),
+        ["start a", "start slow", "stop slow", "stop a"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fatal_failure_during_a_later_start_stops_the_host() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("fail-in-start")
+        .configure_services(move |_, services| {
+            services
+                .add(Custom::new("crash", &l, |cx| {
+                    cx.spawn("pump", async { Err("db gone".into()) });
+                    Box::pin(async { Ok(()) })
+                }))
+                .add(Custom::slow("slow", &l));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        host.run_until(std::future::pending()),
+    )
+    .await
+    .expect("the failure is heard while a service is still starting");
+
+    assert!(
+        matches!(&result, Err(HostError::ServiceFailed { service, error, .. }) if service == "crash" && error.to_string().contains("db gone")),
+        "{result:?}"
+    );
+    assert_eq!(
+        log.lines(),
+        ["start crash", "start slow", "stop slow", "stop crash"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_chooses_the_exit_code_with_stop_with_and_the_rest_do_not_start() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("exit-code-in-start")
+        .configure_services(move |_, services| {
+            services
+                .add(Custom::new("migrate", &l, |cx| {
+                    // 영구 실패: 감시자가 다시 띄우지 않기로 약속한 코드.
+                    cx.lifetime()
+                        .stop_with("schema is newer than this build", 78);
+                    Box::pin(async { Ok(()) })
+                }))
+                .add(Probe::new("web", &l));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let lifetime = host.lifetime();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        host.run_until(std::future::pending()),
+    )
+    .await
+    .expect("stops");
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(lifetime.exit_code(), 78);
+    assert_eq!(log.lines(), ["start migrate", "stop migrate"]);
+}
+
+/// 앱이 정한 원인 오류: 실행 파일이 원인 사슬에서 찾아 종료 코드를 고른다.
+#[derive(Debug)]
+struct SchemaTooNew;
+
+impl std::fmt::Display for SchemaTooNew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("schema is newer than this build")
+    }
+}
+
+impl std::error::Error for SchemaTooNew {}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_keeps_its_cause_in_the_source_chain() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("start-cause")
+        .configure_services(move |_, services| {
+            services.add(Custom::new("migrate", &l, |_| {
+                Box::pin(async { Err(Box::new(SchemaTooNew) as BoxError) })
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let error = host
+        .run_until(std::future::pending())
+        .await
+        .expect_err("start fails");
+
+    let cause = std::error::Error::source(&error);
+    assert!(
+        cause
+            .and_then(|cause| cause.downcast_ref::<SchemaTooNew>())
+            .is_some(),
+        "the cause is kept: {error:?}"
+    );
+    // 원인은 source에만 있다: 사슬을 찍는 쪽(anyhow `{:#}`, 실행 파일)이 두 번 찍지 않는다.
+    assert_eq!(error.to_string(), "service `migrate` failed to start");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_failing_while_the_host_stops_is_not_reported_as_a_clean_exit() {
+    // 멈춤 신호를 받고 마지막으로 비우다 실패한다. 정책이 `StopHost`면 정상 종료로 보이면 안 된다.
+    let host = builder("fail-while-stopping")
+        .configure_services(|_, services| {
+            services.add(background("pump", |stopping| async move {
+                stopping.cancelled().await;
+                Err::<(), BoxError>("last flush failed".into())
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let result = host.run_until(async {}).await;
+
+    assert!(
+        matches!(&result, Err(HostError::ServiceFailed { service, .. }) if service == "pump"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ignored_failure_while_the_host_stops_still_ends_cleanly() {
+    let host = builder("ignore-while-stopping")
+        .configure_services(|_, services| {
+            services.add_with(
+                background("extra", |stopping| async move {
+                    stopping.cancelled().await;
+                    Err::<(), BoxError>("last flush failed".into())
+                }),
+                OnFailure::Ignore,
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.expect("ignored by policy");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_worker_keeps_its_cause_in_the_source_chain() {
+    let host = builder("worker-cause")
+        .configure_services(|_, services| {
+            services.add(background("migrate", |_stopping| async {
+                Err::<(), BoxError>(Box::new(SchemaTooNew))
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let error = host
+        .run_until(std::future::pending())
+        .await
+        .expect_err("the worker fails");
+
+    assert!(
+        std::error::Error::source(&error)
+            .and_then(|cause| cause.downcast_ref::<SchemaTooNew>())
+            .is_some(),
+        "the cause is kept: {error:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_steps_add_up_in_order() {
+    let log = Log::default();
+    let (first, second) = (log.clone(), log.clone());
+    let host = builder("configure-twice")
+        .configure_services(move |_, services| {
+            services.add(Probe::new("a", &first));
+            Ok(())
+        })
+        .configure_services(move |_, services| {
+            services.add(Probe::new("b", &second));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(log.lines(), ["start a", "start b", "stop b", "stop a"]);
+}
+
+#[test]
+fn the_last_environment_on_the_command_line_wins_like_any_other_key() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let out = Arc::clone(&seen);
+    builder("environment-last")
+        .args(["--environment=Production", "--environment=Staging"])
+        .configure_services(move |cx, _| {
+            *out.lock().expect("lock") = cx.environment().name().to_owned();
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    assert_eq!(*seen.lock().expect("lock"), "Staging");
+}
+
+#[test]
+fn a_switch_without_a_value_does_not_swallow_the_next_switch() {
+    let result = builder("missing-value")
+        .args(["--environment", "--logging.level=debug"])
+        .build();
+
+    assert!(
+        matches!(&result, Err(HostError::Config(why)) if why.contains("--environment")),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_failure_turns_code_zero_into_an_error_but_keeps_a_code_the_app_chose() {
+    // 앱이 감시자와 약속한 코드(다시 띄워 줘, 띄우지 마)는 멈추다 난 실패가 바꾸지 않는다.
+    for (code, fails) in [(0, true), (76, false)] {
+        let host = builder("late-failure-code")
+            .configure_services(|_, services| {
+                services.add(background("pump", |stopping| async move {
+                    stopping.cancelled().await;
+                    Err::<(), BoxError>("last flush failed".into())
+                }));
+                Ok(())
+            })
+            .build()
+            .unwrap();
+        let lifetime = host.lifetime();
+
+        let (result, ()) = tokio::join!(host.run_until(std::future::pending()), async {
+            // 서비스가 시작한 뒤에 멈춘다(먼저 멈추면 시작하지 않는다).
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            lifetime.stop_with("app is done", code);
+        });
+
+        assert_eq!(result.is_err(), fails, "code {code}: {result:?}");
+        assert_eq!(lifetime.exit_code(), code);
+    }
+}
