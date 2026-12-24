@@ -1,0 +1,3 @@
+# 시험 코드에서는 unwrap·expect로 실패를 바로 드러낸다.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
