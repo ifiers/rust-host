@@ -1,0 +1,522 @@
+//! 호스트 빌더: 설정 계층, 환경 이름, 옵션, 로깅, 등록 단계.
+
+use std::collections::HashMap;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use config::{Config, Environment as EnvSource, File, FileFormat};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
+use crate::HostError;
+use crate::lifetime::Host;
+use crate::service::Services;
+
+/// 타입 있는 옵션 묶음(.NET `IOptions<T>` + `ValidateOnStart`).
+///
+/// 섹션이 없으면 빈 묶음에서 읽으므로 필드에 `#[serde(default)]`를 두면 기본값이 된다.
+/// [`HostContext::options`]가 묶은 뒤 바로 `validate`를 부르고, 틀리면 시작을 거부한다.
+pub trait Options: DeserializeOwned {
+    /// 설정 섹션 이름(소문자 snake_case). 예: `app`.
+    const SECTION: &'static str;
+
+    /// 값 사이의 규칙을 본다. `Err`의 글자가 시작 거부 까닭이 된다.
+    fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// 환경 이름(.NET `IHostEnvironment.EnvironmentName`). 기본 `Production`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment(String);
+
+impl Environment {
+    /// 잘 알려진 이름(`Development`, `Staging`, `Production`)은 대소문자와 상관없이
+    /// 파일 이름(`appsettings.Development.json`)과 같은 철자로 맞춘다. 대소문자를 가리는
+    /// 파일 시스템에서 `development`가 그 파일을 놓치지 않게 하려는 것이다.
+    fn named(name: String) -> Self {
+        let known = ["Development", "Staging", "Production"]
+            .into_iter()
+            .find(|known| known.eq_ignore_ascii_case(&name));
+        Self(known.map_or(name, str::to_owned))
+    }
+
+    /// 이름.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// `Development`인가(대소문자 무관).
+    pub fn is_development(&self) -> bool {
+        self.0.eq_ignore_ascii_case("development")
+    }
+
+    /// `Production`인가(대소문자 무관).
+    pub fn is_production(&self) -> bool {
+        self.0.eq_ignore_ascii_case("production")
+    }
+}
+
+/// 등록 단계가 받는 것: 환경과 설정.
+pub struct HostContext {
+    environment: Environment,
+    config: Config,
+}
+
+impl HostContext {
+    /// 환경 이름.
+    pub fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    /// 옵션 묶음을 읽고 검증한다. 틀리면 [`HostError::Options`].
+    pub fn options<T: Options>(&self) -> Result<T, HostError> {
+        let bad = |reason: String| HostError::Options {
+            section: T::SECTION,
+            reason,
+        };
+        let value: T = match self.config.get::<T>(T::SECTION) {
+            Ok(value) => value,
+            Err(config::ConfigError::NotFound(_)) => Config::default()
+                .try_deserialize::<T>()
+                .map_err(|e| bad(e.to_string()))?,
+            Err(error) => return Err(bad(error.to_string())),
+        };
+        value.validate().map_err(bad)?;
+        Ok(value)
+    }
+
+    /// 키 하나의 글자 값(예: `logging.level`). 없으면 `None`.
+    pub fn get_string(&self, key: &str) -> Option<String> {
+        self.config.get_string(key).ok()
+    }
+}
+
+type Configure = Box<dyn FnOnce(&HostContext, &mut Services) -> Result<(), HostError>>;
+
+/// writer와 함께 호스트가 쥘 것(예: `non_blocking`의 `WorkerGuard`).
+pub(crate) type LogGuard = Box<dyn std::any::Any + Send>;
+
+type MakeLogWriter =
+    Box<dyn FnOnce(&HostContext) -> Result<(BoxMakeWriter, Option<LogGuard>), HostError>>;
+
+/// 호스트 빌더(.NET `HostApplicationBuilder`).
+pub struct HostBuilder {
+    name: String,
+    args: Vec<String>,
+    content_root: Option<PathBuf>,
+    env_prefix: String,
+    env_vars: Option<HashMap<String, String>>,
+    defaults: Vec<(String, String)>,
+    logging: bool,
+    log_writer: Option<MakeLogWriter>,
+    configure: Vec<Configure>,
+}
+
+/// 섹션 `host`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct HostOptions {
+    /// 멈춤 전체의 유예(초).
+    shutdown_timeout_secs: u64,
+}
+
+impl Default for HostOptions {
+    fn default() -> Self {
+        Self {
+            shutdown_timeout_secs: 10,
+        }
+    }
+}
+
+impl Options for HostOptions {
+    const SECTION: &'static str = "host";
+
+    fn validate(&self) -> Result<(), String> {
+        if !(1..=300).contains(&self.shutdown_timeout_secs) {
+            return Err("shutdown_timeout_secs must be between 1 and 300".into());
+        }
+        Ok(())
+    }
+}
+
+/// 섹션 `logging`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LoggingOptions {
+    /// `tracing_subscriber::EnvFilter` 지시문. 예: `info`, `info,my_app=debug`.
+    level: String,
+}
+
+impl Default for LoggingOptions {
+    fn default() -> Self {
+        Self {
+            level: "info".into(),
+        }
+    }
+}
+
+impl Options for LoggingOptions {
+    const SECTION: &'static str = "logging";
+}
+
+impl HostBuilder {
+    pub(crate) fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            args: Vec::new(),
+            content_root: None,
+            env_prefix: "APP".to_owned(),
+            env_vars: None,
+            defaults: Vec::new(),
+            logging: true,
+            log_writer: None,
+            configure: Vec::new(),
+        }
+    }
+
+    /// 명령줄(실행 파일 이름은 빼고). `--섹션.키=값` 또는 `--섹션.키 값`, `--environment=이름`.
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// `appsettings*.json`을 찾는 폴더. 기본은 현재 폴더.
+    #[must_use]
+    pub fn content_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.content_root = Some(root.into());
+        self
+    }
+
+    /// 환경 변수 머리. 기본 `APP`: 설정은 `APP__섹션__키`, 환경 이름은 `APP_ENVIRONMENT`.
+    /// 이름의 대소문자는 가리지 않는다. 대소문자만 다른 이름이 둘 다 있으면(Linux) 대문자 쪽이 이긴다.
+    #[must_use]
+    pub fn env_prefix(mut self, prefix: &str) -> Self {
+        self.env_prefix = prefix.to_owned();
+        self
+    }
+
+    /// 프로세스 환경 변수 대신 이 표를 읽는다(시험용. 프로세스 환경을 바꾸지 않으려고).
+    #[must_use]
+    pub fn env_vars<I, K, V>(mut self, vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.env_vars = Some(
+            vars.into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        );
+        self
+    }
+
+    /// 가장 아래 계층의 기본값 하나(키는 `섹션.키`).
+    #[must_use]
+    pub fn default_value(mut self, key: &str, value: &str) -> Self {
+        self.defaults
+            .push((key.to_ascii_lowercase(), value.to_owned()));
+        self
+    }
+
+    /// 로깅 구독자를 켤지(기본 켬). 시험이 자기 구독자를 쓸 때 끈다.
+    #[must_use]
+    pub fn logging(mut self, enabled: bool) -> Self {
+        self.logging = enabled;
+        self
+    }
+
+    /// 기록을 표준 출력 대신 이 writer로 보낸다(색 없음). 파일에 쓰고 돌려 쓰기는 앱이 고른
+    /// 라이브러리가 맡는다. 예: `tracing_appender::rolling::daily(폴더, "app.log")`, 막히지 않게
+    /// 하려면 `tracing_appender::non_blocking`으로 감싸고 받은 guard를 `main`이 끝까지 쥔다(guard를 호스트에 맡기려면 [`log_writer_with_guard`](Self::log_writer_with_guard)).
+    ///
+    /// `.logging(false)`면 쓰지 않는다. 프로세스에 구독자가 이미 있으면(시험, 앱이 먼저 켬) 그것을
+    /// 두고 이 writer는 버린 뒤 그 구독자로 `warn`을 남긴다.
+    #[must_use]
+    pub fn log_writer<W>(mut self, writer: W) -> Self
+    where
+        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+    {
+        self.log_writer = Some(Box::new(move |_| Ok((BoxMakeWriter::new(writer), None))));
+        self
+    }
+
+    /// [`log_writer`](Self::log_writer)와 같되, 설정을 읽은 뒤 writer를 만든다(파일 경로, 크기
+    /// 한도, 남길 개수 같은 값을 설정에서 고를 때). 설정 계층을 다 읽은 뒤, 등록 단계 전에 한 번
+    /// 부른다. `Err`면 시작을 거부한다(예: `cx.options()?`의 [`HostError::Options`]).
+    /// `.logging(false)`이거나 프로세스에 구독자가 이미 있으면 부르지 않는다.
+    #[must_use]
+    pub fn log_writer_from<W, F>(mut self, make: F) -> Self
+    where
+        F: FnOnce(&HostContext) -> Result<W, HostError> + 'static,
+        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+    {
+        self.log_writer = Some(Box::new(move |cx| {
+            make(cx).map(|writer| (BoxMakeWriter::new(writer), None))
+        }));
+        self
+    }
+
+    /// [`log_writer_from`](Self::log_writer_from)와 같되, writer와 함께 쥘 guard를 받는다. 호스트가
+    /// guard를 쥐고 있다가 `run`이 마지막 기록("application stopped")을 남긴 뒤에 버린다. 그래서
+    /// `main`이 guard를 따로 들 필요가 없다. `run` 없이 호스트를 버리면 그때 버린다.
+    ///
+    /// guard를 버리면 그 writer의 기록도 끝난다(`non_blocking`이면 남은 줄을 쓰고 작업 스레드가
+    /// 멈추며, 그 뒤 줄은 버려진다). `run`이 돌아온 뒤 `main`이 남기는 기록까지 그 writer로 보내야
+    /// 하면 이 메서드 대신 [`log_writer_from`](Self::log_writer_from)을 쓰고 guard를 `main`이 쥔다.
+    ///
+    /// ```ignore
+    /// Host::builder("app").log_writer_with_guard(|cx| {
+    ///     let options: LogFileOptions = cx.options()?;
+    ///     let file = tracing_appender::rolling::daily(&options.dir, "app.log");
+    ///     Ok(tracing_appender::non_blocking(file)) // (NonBlocking, WorkerGuard)
+    /// })
+    /// ```
+    #[must_use]
+    pub fn log_writer_with_guard<W, G, F>(mut self, make: F) -> Self
+    where
+        F: FnOnce(&HostContext) -> Result<(W, G), HostError> + 'static,
+        W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+        G: Send + 'static,
+    {
+        self.log_writer = Some(Box::new(move |cx| {
+            make(cx).map(|(writer, guard)| {
+                (
+                    BoxMakeWriter::new(writer),
+                    Some(Box::new(guard) as LogGuard),
+                )
+            })
+        }));
+        self
+    }
+
+    /// 등록 단계: 옵션을 읽고, 조립(`compose`)하고, 호스티드 서비스를 등록한다. 여러 번 부르면 부른
+    /// 순서대로 모두 돈다.
+    #[must_use]
+    pub fn configure_services(
+        mut self,
+        configure: impl FnOnce(&HostContext, &mut Services) -> Result<(), HostError> + 'static,
+    ) -> Self {
+        self.configure.push(Box::new(configure));
+        self
+    }
+
+    /// 설정 계층 → 로깅 → 등록 단계. 틀린 설정·옵션이면 `Err`(시작 거부).
+    pub fn build(self) -> Result<Host, HostError> {
+        let env_vars = fold_case(match self.env_vars {
+            Some(vars) => vars,
+            None => process_env(&self.env_prefix)?,
+        });
+        let cli = parse_args(&self.args)?;
+        let environment = Environment::named(
+            cli.iter()
+                .rev() // 되풀이한 키는 뒤가 이긴다(다른 키와 같다)
+                .find(|(k, _)| k == "environment")
+                .map(|(_, v)| v.clone())
+                .or_else(|| {
+                    env_vars
+                        .get(&environment_variable(&self.env_prefix))
+                        .cloned()
+                })
+                .unwrap_or_else(|| "Production".to_owned()),
+        );
+
+        let root = match self.content_root {
+            Some(root) => root,
+            None => std::env::current_dir().map_err(|e| HostError::Config(e.to_string()))?,
+        };
+        let config = layered_config(
+            &self.defaults,
+            &root,
+            &environment,
+            &self.env_prefix,
+            env_vars,
+            &cli,
+        )?;
+        let cx = HostContext {
+            environment,
+            config,
+        };
+
+        let host_options: HostOptions = cx.options()?;
+        let logging: LoggingOptions = cx.options()?;
+        let mut log_guard = None;
+        if self.logging {
+            let writer = match self.log_writer {
+                // 구독자가 이미 있으면 writer를 만들지 않는다(파일·쓰기 스레드를 헛되이 만들지 않게).
+                Some(_) if tracing::dispatcher::has_been_set() => {
+                    tracing::warn!("a tracing subscriber was already set; log_writer is not used");
+                    None
+                }
+                Some(make) => {
+                    let (writer, guard) = make(&cx)?;
+                    log_guard = guard;
+                    Some(writer)
+                }
+                None => None,
+            };
+            init_logging(&logging.level, writer)?;
+        }
+
+        let mut services = Services::default();
+        for configure in self.configure {
+            configure(&cx, &mut services)?;
+        }
+        tracing::info!(
+            app = %self.name,
+            environment = cx.environment.name(),
+            services = services.len(),
+            "host built"
+        );
+        Ok(Host::new(
+            self.name,
+            cx.environment,
+            services,
+            Duration::from_secs(host_options.shutdown_timeout_secs),
+            log_guard,
+        ))
+    }
+}
+
+/// 환경 이름을 담는 환경 변수의 이름(소문자, [`fold_case`]의 열쇠).
+fn environment_variable(prefix: &str) -> String {
+    format!("{prefix}_ENVIRONMENT").to_lowercase()
+}
+
+/// 이름을 소문자로 모은다. 대소문자만 다른 이름이 여럿이면 바이트 순서로 앞선 것(대문자 쪽)이
+/// 이긴다. 해시 순서에 맡기면 실행마다 달라진다.
+fn fold_case(vars: HashMap<String, String>) -> HashMap<String, String> {
+    let mut vars: Vec<_> = vars.into_iter().collect();
+    vars.sort_unstable();
+    let mut folded = HashMap::with_capacity(vars.len());
+    for (key, value) in vars {
+        folded.entry(key.to_lowercase()).or_insert(value);
+    }
+    folded
+}
+
+/// 프로세스 환경 변수. 이름이나 값이 유니코드가 아닌 것은 우리 설정(`prefix`)이면 시작을 거부하고,
+/// 남의 것이면 건너뛴다(`std::env::vars`는 하나만 있어도 panic한다).
+fn process_env(prefix: &str) -> Result<HashMap<String, String>, HostError> {
+    // 읽을 때 이름의 대소문자를 가리지 않으므로 여기서도 가리지 않는다.
+    let section = format!("{prefix}__").to_lowercase();
+    let environment = environment_variable(prefix);
+    let mut vars = HashMap::new();
+    for (key, value) in std::env::vars_os() {
+        if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
+            vars.insert(key.to_owned(), value.to_owned());
+            continue;
+        }
+        let key = key.to_string_lossy();
+        let name = key.to_lowercase();
+        if name.starts_with(&section) || name == environment {
+            return Err(HostError::Config(format!(
+                "environment variable {key} is not valid Unicode"
+            )));
+        }
+    }
+    Ok(vars)
+}
+
+/// `--a.b=값`, `--a.b 값`을 `(a.b, 값)`으로. 키는 소문자.
+fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
+    let mut out = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let Some(switch) = arg.strip_prefix("--") else {
+            return Err(HostError::Config(format!(
+                "unexpected argument {arg:?}; use --section.key=value"
+            )));
+        };
+        let (key, value) = match switch.split_once('=') {
+            Some((key, value)) => (key.to_owned(), value.to_owned()),
+            None => {
+                // `--`로 시작하는 것은 값이 아니라 다음 스위치다. 그런 값은 `--키=값`으로 준다.
+                let value = iter
+                    .next()
+                    .filter(|next| !next.starts_with("--"))
+                    .ok_or_else(|| {
+                        HostError::Config(format!("argument --{switch} needs a value"))
+                    })?;
+                (switch.to_owned(), value.clone())
+            }
+        };
+        if key.is_empty() {
+            return Err(HostError::Config(format!("empty key in {arg:?}")));
+        }
+        out.push((key.to_ascii_lowercase(), value));
+    }
+    Ok(out)
+}
+
+fn layered_config(
+    defaults: &[(String, String)],
+    root: &std::path::Path,
+    environment: &Environment,
+    prefix: &str,
+    env_vars: HashMap<String, String>,
+    cli: &[(String, String)],
+) -> Result<Config, HostError> {
+    let config_error = |e: config::ConfigError| HostError::Config(e.to_string());
+    let mut builder = Config::builder();
+    for (key, value) in defaults {
+        builder = builder
+            .set_default(key.as_str(), value.as_str())
+            .map_err(config_error)?;
+    }
+    builder = builder
+        .add_source(
+            File::from(root.join("appsettings.json"))
+                .format(FileFormat::Json)
+                .required(false),
+        )
+        .add_source(
+            File::from(root.join(format!("appsettings.{}.json", environment.name())))
+                .format(FileFormat::Json)
+                .required(false),
+        )
+        .add_source(
+            EnvSource::with_prefix(prefix)
+                .prefix_separator("__")
+                .separator("__")
+                .source(Some(env_vars)),
+        );
+    for (key, value) in cli {
+        if key == "environment" {
+            continue;
+        }
+        builder = builder
+            .set_override(key.as_str(), value.as_str())
+            .map_err(config_error)?;
+    }
+    builder.build().map_err(config_error)
+}
+
+fn init_logging(level: &str, writer: Option<BoxMakeWriter>) -> Result<(), HostError> {
+    let filter = tracing_subscriber::EnvFilter::try_new(level)
+        .map_err(|e| HostError::Config(format!("logging.level {level:?}: {e}")))?;
+    // 이미 켜져 있으면(같은 프로세스의 시험) 그대로 둔다.
+    let fmt = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false);
+    match writer {
+        Some(writer) => {
+            if fmt.with_ansi(false).with_writer(writer).try_init().is_err() {
+                tracing::warn!("a tracing subscriber was already set; log_writer is not used");
+            }
+        }
+        None => {
+            let _ = fmt.with_ansi(std::io::stdout().is_terminal()).try_init();
+        }
+    }
+    Ok(())
+}

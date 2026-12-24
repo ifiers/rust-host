@@ -1,0 +1,39 @@
+# scripts/check.ps1(버전, fmt, clippy, 시험, 구조 검사)을 Linux·Windows에서 돌린다.
+# 태그를 push하면 v<버전> 모양이고 Cargo.toml의 버전과 같은지도 본다(틀린 모양도 잡으려고 모든 태그에서 돈다).
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml의 버전과 rustfmt·clippy를 받는다(러너에 rustup이 있다).
+      - name: toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/check.ps1 -Tag $env:RELEASE_TAG

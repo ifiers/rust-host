@@ -1,0 +1,3 @@
+# 안정판 rustfmt 옵션만 쓴다(nightly 전용 옵션은 경고가 난다).
+use_field_init_shorthand = true
+use_try_shorthand = true
