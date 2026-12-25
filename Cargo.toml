@@ -4,6 +4,7 @@ description = "앱 수명 호스트(.NET Generic Host 대응, ADR 0004): 설정 
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # 전송·도메인·미디에이터를 모르는 수명 틀이라는 표시. tests/architecture.rs가 본다.
