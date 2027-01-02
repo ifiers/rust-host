@@ -6,7 +6,10 @@ use std::io::{ErrorKind, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use config::{Config, Environment as EnvSource, File, FileFormat, Source, ValueKind};
+use config::{
+    Config, ConfigError, Environment as EnvSource, FileFormat, Format, Map, Source, Value,
+    ValueKind,
+};
 use serde::de::{self, DeserializeOwned, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use tracing_subscriber::EnvFilter;
@@ -284,7 +287,8 @@ impl HostBuilder {
         self
     }
 
-    /// 로깅 구독자를 켤지(기본 켬). 시험이 자기 구독자를 쓸 때 끈다.
+    /// 로깅 구독자를 켤지(기본 켬). 시험이 자기 구독자를 쓸 때 끈다. 끄면 `logging.level`의 지시문을
+    /// 쓰지 않으므로 검사하지도 않는다.
     #[must_use]
     pub fn logging(mut self, enabled: bool) -> Self {
         self.logging = enabled;
@@ -554,6 +558,20 @@ fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     Ok(())
 }
 
+/// 이미 읽어 검사한 설정 파일.
+#[derive(Clone, Debug)]
+struct ReadFile(Map<String, Value>);
+
+impl Source for ReadFile {
+    fn clone_into_box(&self) -> Box<dyn Source + Send + Sync> {
+        Box::new(self.clone())
+    }
+
+    fn collect(&self) -> Result<Map<String, Value>, ConfigError> {
+        Ok(self.0.clone())
+    }
+}
+
 /// 한 객체에 같은 키가 두 번 나오지 않는 JSON. 값은 버린다.
 struct UniqueKeys;
 
@@ -633,15 +651,30 @@ fn layered_config(
         return Err(environment_ignored("default values"));
     }
     reject_overlap(defaults.iter().map(|(key, _)| key.clone()))?;
+    // `config`는 경로로 읽지 못하는 이름(`a.b.`)을 오류 없이 맨 위 키로 둔다. 그러면 아무도 읽지 않는다.
+    for name in env_vars
+        .keys()
+        .filter(|name| name.starts_with(&env_section))
+    {
+        let key = name[env_section.len()..].replace("__", ".");
+        if Config::builder().set_default(&key, "").is_err() {
+            return Err(HostError::Config(format!(
+                "environment variable {} is not a setting key",
+                name.to_uppercase()
+            )));
+        }
+    }
     reject_overlap(
         env_vars
             .keys()
             .filter_map(|name| name.strip_prefix(&env_section))
             .map(|key| key.replace("__", ".")),
     )?;
-    reject_overlap(cli.iter().map(|(key, _)| key.clone()))?;
+    // 환경 이름은 설정에 넣지 않으므로 섹션 `environment`와 겹치지 않는다.
+    let settings = cli.iter().filter(|(key, _)| key != "environment");
+    reject_overlap(settings.map(|(key, _)| key.clone()))?;
     let file = |name: String| {
-        let path = root.join(name);
+        let path = root.join(&name);
         // `required(false)`는 읽지 못하는 파일(권한, 잠금)도 없는 것으로 친다. 정말 없을 때만 건너뛴다.
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -649,12 +682,15 @@ fn layered_config(
                 let text = std::str::from_utf8(&bytes).map_err(|e| {
                     HostError::Config(format!("{} is not UTF-8: {e}", path.display()))
                 })?;
-                // `config`는 되풀이한 키 가운데 마지막 것만 남긴다. BOM은 `config`처럼 건너뛴다.
-                serde_json::from_str::<UniqueKeys>(text.trim_start_matches('\u{feff}'))
-                    .map_err(|e| HostError::Config(format!("{}: {e}", path.display())))?;
+                // `config`는 되풀이한 키 가운데 마지막 것만 남긴다. BOM은 건너뛴다.
+                let text = text.trim_start_matches('\u{feff}');
                 let place = path.display().to_string();
-                let file = File::from(path).format(FileFormat::Json);
-                let top = file.collect().map_err(config_error)?;
+                serde_json::from_str::<UniqueKeys>(text)
+                    .map_err(|e| HostError::Config(format!("{place}: {e}")))?;
+                // `config`의 `File`은 파일을 다시 읽는다. 검사한 글을 그대로 쓰고, 오류 글에 나올 경로를 준다.
+                let top = FileFormat::Json
+                    .parse(Some(&place), text)
+                    .map_err(|e| HostError::Config(format!("{place}: {e}")))?;
                 if top.iter().any(|(key, value)| {
                     key.eq_ignore_ascii_case("environment")
                         && !matches!(value.kind, ValueKind::Table(_))
@@ -662,12 +698,22 @@ fn layered_config(
                     return Err(environment_ignored(&place));
                 }
                 // `config`는 파일의 맨 위 키도 경로(`a.b`)로 읽는다.
-                reject_overlap(top.into_keys())?;
-                Ok(Some(file))
+                reject_overlap(top.keys().cloned())?;
+                Ok(Some(ReadFile(top)))
             }
             // 대상이 없는 링크도 `NotFound`다. 링크가 있으면 파일을 둔 것으로 본다.
             Err(e) if e.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err() => {
-                Ok(None)
+                // 대소문자를 가리는 파일 시스템에서 철자가 다른 파일을 조용히 건너뛰지 않는다.
+                let names = std::fs::read_dir(root).into_iter().flatten().flatten();
+                let other = names
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .find(|other| other.eq_ignore_ascii_case(&name));
+                match other {
+                    Some(other) => Err(HostError::Config(format!(
+                        "found {other} but the file to read is {name}"
+                    ))),
+                    None => Ok(None),
+                }
             }
             Err(e) => Err(HostError::Config(format!(
                 "cannot read {}: {e}",

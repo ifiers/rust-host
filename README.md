@@ -132,7 +132,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 5. 명령줄 `--섹션.키=값`
 
 - 파일은 없어도 된다. 현재 폴더에서 찾고, `.content_root(폴더)`로 바꾼다.
-- 환경 이름은 `--environment=이름`이나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다.
+- 환경 이름은 `--environment=이름`이나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다. `development`, `staging`, `production`은 어떤 대소문자로 적어도 `Development`, `Staging`, `Production`이 되므로 파일 이름은 `appsettings.Production.json`처럼 적는다.
 - 환경 변수의 머리 `APP`은 `.env_prefix("이름")`으로 바꾼다.
 - 비밀값은 파일 대신 환경 변수로 준다.
 - 옵션의 섹션과 필드 이름은 소문자 snake_case로 둔다. 1·4·5의 키는 소문자로 바뀌므로 `maxItems` 같은 필드에는 닿지 않는다. 위의 예처럼 `deny_unknown_fields`를 두면 그런 값을 거부한다.
@@ -147,12 +147,13 @@ error: bad options in section `tick`: interval_ms must be at least 1
 
 아래처럼 틀린 설정은 조용히 넘기지 않고 시작을 거부한다(종료 코드 2).
 
-- `logging.level`이 비었거나 레벨이 없는 낱말이 있다(`warning`, `my_app`). 한 모듈을 모두 켜려면 `info,my_app=trace`라고 적는다. 기본 레벨(`info`) 없이 `my_app=trace`만 적으면 호스트의 `ERROR`를 포함해 나머지 기록이 모두 꺼진다. `[span]` 지시문은 레벨이 없어도 된다.
+- `logging.level`이 비었거나(`.logging(false)`면 이 키를 검사하지 않는다) 레벨이 없는 낱말이 있다(`warning`, `my_app`). 한 모듈을 모두 켜려면 `info,my_app=trace`라고 적는다. 기본 레벨(`info`) 없이 `my_app=trace`만 적으면 호스트의 `ERROR`를 포함해 나머지 기록이 모두 꺼진다. `[span]` 지시문은 레벨이 없어도 된다.
 - `host.shutdown_timeout_secs`가 정수가 아니다.
 - 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
 - 환경 이름이 비었거나 앞뒤에 공백이 있다. 또는 환경 이름을 읽지 않는 곳에 적었다: `APP__ENVIRONMENT`(밑줄은 하나다), 파일의 `"environment"`, `.default_value("environment", ..)`.
-- `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이 아니다. 또는 `.content_root(폴더)`로 준 폴더가 없다.
+- `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이 아니다. 대소문자만 다른 이름의 파일만 있다(Linux의 `appsettings.production.json`). 또는 `.content_root(폴더)`로 준 폴더가 없다.
 - 파일의 한 객체에 같은 키를 두 번 적었다.
+- 환경 변수 `APP__..`의 나머지를 키로 읽을 수 없다(`APP__TICK__INTERVAL_MS__`).
 - 한 파일 안에서, 환경 변수끼리, 또는 명령줄끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`).
 
 기록은 표준 출력으로 나간다. 터미널이면 색을 쓰고, 환경 변수 `NO_COLOR`가 있으면 쓰지 않는다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.
