@@ -856,6 +856,19 @@ fn the_environment_name_written_like_a_setting_refuses_to_start() {
 }
 
 #[test]
+fn a_dotted_key_next_to_its_section_in_a_file_refuses_to_start() {
+    // `config`는 파일의 맨 위 키도 경로로 읽는다.
+    let error = build_with_file("overlap-file", r#"{ "a": { "b": 1 }, "a.b": 2 }"#)
+        .err()
+        .expect("the keys overlap");
+
+    assert!(
+        matches!(&error, HostError::Config(why) if why.contains("cannot both be set")),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_settings_file_that_cannot_be_read_refuses_to_start() {
     // 권한이나 잠금으로 못 읽는 것을 대신해, 어느 플랫폼에서나 읽을 수 없는 폴더를 둔다.
     for file in ["appsettings.json", "appsettings.Production.json"] {
@@ -1294,6 +1307,85 @@ async fn a_failure_right_after_stop_with_does_not_replace_the_code_the_app_chose
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(lifetime.exit_code(), 78);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_failing_after_stop_with_does_not_replace_the_code_the_app_chose() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("stop-with-then-start-fails")
+        .configure_services(move |_, services| {
+            services.add(Custom::new("migrate", &l, |cx| {
+                let lifetime = cx.lifetime();
+                cx.spawn("check", async move {
+                    lifetime.stop_with("schema is newer than this build", 78);
+                    Ok(())
+                });
+                Box::pin(async { Ok(()) })
+            }));
+            // 시작이 끝나는 때에는 이미 멈추기로 했다.
+            services.add(Custom::new("web", &l, |cx| {
+                let stop = cx.lifetime();
+                Box::pin(async move {
+                    while stop.exit_code() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    Err("port in use".into())
+                })
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let lifetime = host.lifetime();
+
+    let result = host.run_until(std::future::pending()).await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(lifetime.exit_code(), 78);
+    assert!(log.lines().contains(&"stop migrate".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_lets_go_of_the_services_that_will_not_run_before_stopping() {
+    // 앞의 워커는 보내는 쪽이 모두 사라질 때까지 비운다. 시작하지 못했거나 시작하지 않을 서비스가
+    // 보내는 쪽을 쥔 채 남아 있으면 워커가 유예를 다 쓰고 버려진다.
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("failed-start-lets-go")
+        .configure_services(move |_, services| {
+            let (jobs, mut queue) = tokio::sync::mpsc::channel::<()>(1);
+            let worker = l.clone();
+            services.add(background("drain", move |_| async move {
+                while queue.recv().await.is_some() {}
+                worker.push("drained");
+                Ok(())
+            }));
+            let (held_by_broken, held_by_next) = (jobs.clone(), jobs);
+            services.add(Custom::new("broken", &l, move |_| {
+                let _held = &held_by_broken;
+                Box::pin(async { Err("port in use".into()) })
+            }));
+            services.add(Custom::new("never-started", &l, move |_| {
+                let _held = &held_by_next;
+                Box::pin(async { Ok(()) })
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(std::future::pending())
+        .await
+        .expect_err("start fails");
+
+    assert!(
+        log.lines().contains(&"drained".to_owned()),
+        "{:?}",
+        log.lines()
+    );
+    assert_eq!(started.elapsed().as_secs(), 0, "did not use up the grace");
 }
 
 #[tokio::test(start_paused = true)]
