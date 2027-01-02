@@ -112,6 +112,14 @@ error: bad options in section `tick`: interval_ms must be at least 1
 
 `start`와 `stop`을 따로 정해야 하는 서비스는 `HostedService` 트레이트를 구현한다. 자세한 약속은 `cargo doc --open`으로 본다.
 
+## 멈추는 순서
+
+나중에 등록한 서비스부터 하나씩 멈춘다. 서비스의 멈춤 토큰(`stopping`)은 자기 차례에 취소되고, 그 서비스의 `stop`이 끝나야 다음 서비스의 차례가 온다. 그래서 큐 배달을 요청 수신보다 먼저 등록하면, 수신이 마지막 요청을 마칠 때까지 배달이 일하고, 그 뒤 남은 것을 비우고 끝난다.
+
+- 멈추는 시간은 서비스별로 더해진다. 한 서비스가 전체 유예(`host.shutdown_timeout_secs`)를 다 쓰지 않게, 오래 걸릴 수 있는 서비스는 `services.add_with(서비스, ServiceOptions::default().stop_timeout(..))`로 마감을 정한다.
+- 전체 유예가 다 되면 차례가 오지 않은 서비스까지 모두 멈추라고 알리고 1초 더 기다린 뒤 돌아온다.
+- `StartContext::spawn`으로 직접 띄운 일은 그 서비스의 `stop`이 기다려야 순서가 지켜진다. `host::background`는 스스로 기다린다.
+
 ## 설정
 
 뒤의 것이 앞의 것을 이긴다.

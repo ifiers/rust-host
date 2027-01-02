@@ -31,8 +31,8 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - `.configure_services(|cx, services| ..)`의 닫힘이 등록 단계다. 여러 번 부르면 부른 순서대로 모두 돈다(뒤의 것이 앞의 것을 바꾸지 않는다). 그 안에서 `cx.options::<T>()`로 옵션을 읽고, 앱을 조립하고, `services.add(..)`로 서비스를 등록한다. 호스트는 조립 결과인 서비스만 받는다.
    - `.build()` 순서: 설정 계층 읽기 → 로깅 켜기 → 등록 단계. 잘못된 설정·옵션이면 `Err`이고, 실행 파일은 종료 코드 2로 시작을 거부한다. 등록 단계의 실패는 원인 사슬까지 기록한 뒤 돌려주고, 닫힘이 `HostError::Services`에 담은 원인은 `source`로 남는다.
 2. **호스티드 서비스**: `trait HostedService { fn name(); fn start(&mut self, StartContext); fn stop(&mut self, StopContext); }`. `start`와 `stop`은 `BoxFuture`를 돌려준다.
-   - `StartContext`는 서비스마다 자식 `CancellationToken`(`stopping`, 멈춤이 시작되면 취소)을 준다.
-   - `StartContext::spawn(이름, 미래값)`은 오래 도는 일을 호스트의 `TaskTracker`에 올린다. 그 일이 `Err`를 내거나 panic하면 실패로 알린다. 돌려준 손잡이로 abort한 일도 정리가 끝날 때까지 기다린다.
+   - `StartContext`는 서비스마다 자식 `CancellationToken`(`stopping`, 멈출 때 그 서비스의 `stop` 직전에 취소)을 준다.
+   - `StartContext::spawn(이름, 미래값)`은 오래 도는 일을 호스트의 `TaskTracker`에 올린다. 그 일이 `Err`를 내거나 panic하면 실패로 알린다. `stop`이 기다리지 않은 일은 앞 서비스가 멈추는 동안에도 돌 수 있으므로, 순서가 필요하면 `stop`에서 기다린다. 돌려준 손잡이로 abort한 일도 정리가 끝날 때까지 기다린다.
    - `StopContext`는 종료 유예가 다 되면 취소되는 `deadline` 토큰을 준다.
    - 등록할 때 `services.add_with(서비스, ServiceOptions::default().on_failure(..).stop_timeout(..))`로 서비스마다 실패 정책과 멈춤 마감을 정한다. 멈춤 마감을 넘기면 그 서비스의 `deadline`만 먼저 취소하고 1초(`HURRY`) 더 기다린 뒤 `warn`을 남기고 다음 서비스로 간다. 전체 유예는 그대로 걸린다. 마감이 묶는 것은 `stop` 호출이고, 서비스가 띄운 일은 마지막에 전체 유예 안에서 기다린다.
    - 백그라운드 워커는 `host::background(이름, |stopping| async { .. })` 한 줄로 만든다(.NET `BackgroundService`).
@@ -42,7 +42,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - 시작 중 종료 코드를 정하는 약속: `start`에서 `cx.lifetime().stop_with(까닭, 코드)`를 부르고 `Ok`를 돌려준다. 뒤 서비스는 시작하지 않고, `run`은 `Ok`, `lifetime.exit_code()`는 그 코드다. 예: 데이터베이스 스키마가 이 빌드보다 새로우면 78(감시자가 다시 띄우지 않기로 한 코드), 일시 실패는 `Err`로 돌려 1. 누구든 0이 아닌 코드를 먼저 정했으면 그 뒤의 시작 실패는 기록만 하고 그 코드로 끝난다.
    - 모두 시작하면 `application started`를 남긴다.
    - 종료 신호, `StopHost` 정책 서비스의 실패, `lifetime.stop_application()`·`lifetime.stop_with(까닭, 종료 코드)` 가운데 하나를 기다린다. 앱이 정한 종료 코드는 `run`이 `Ok`로 돌아온 뒤 `lifetime.exit_code()`로 읽어 실행 파일이 그대로 끝낸다(.NET `Environment.ExitCode`). 멈춤은 처음 정한 까닭이 이긴다: 종료 신호나 시작 실패, 서비스 실패로 멈추기 시작한 뒤의 `stop_with`는 코드를 바꾸지 않는다. 실행 파일이 1·2를 쓰므로 앱의 코드는 64 이상으로 고른다.
-   - 멈춤을 시작한다. 모든 `stopping` 토큰을 취소하고, 역순으로 `stop`을 `await`하고, `TaskTracker`를 닫고 기다린다. 이 전체에 유예(`host.shutdown_timeout_secs`, 기본 10초) 상한이 있다. 넘으면 `deadline`을 취소해 서비스에 서두르라고 알리고 1초(`HURRY`) 더 기다린 뒤, 그래도 남은 서비스와 일(`서비스/일`)의 이름을 `warn`으로 남기고 돌아온다. 유예가 다 되자마자 멈춤 미래값을 버리면 서비스가 `deadline`을 볼 틈이 없어 이 1초를 둔다(시험 `shutdown_gives_up_after_the_grace_and_tells_the_service`).
+   - 멈춤을 시작한다. 역순으로 한 서비스씩 그 서비스의 `stopping` 토큰을 취소하고 `stop`을 `await`한 뒤, `TaskTracker`를 닫고 기다린다. 그래서 먼저 등록한 워커는 뒤 서비스가 다 멈출 때까지 일한다. 멈추는 시간이 서비스별로 더해지므로, 오래 걸릴 수 있는 서비스에는 `stop_timeout`을 정해 혼자 유예를 다 쓰지 않게 한다. 시작하지 못한 서비스는 `stop`을 부르지 않고 `stopping`만 바로 취소한다. 이 전체에 유예(`host.shutdown_timeout_secs`, 기본 10초) 상한이 있다. 넘으면 차례가 오지 않은 것까지 `stopping`을 모두 취소하고, `deadline`을 취소해 서비스에 서두르라고 알리고 1초(`HURRY`) 더 기다린 뒤, 그래도 남은 서비스와 일(`서비스/일`)의 이름을 `warn`으로 남기고 돌아온다. 유예가 다 되자마자 멈춤 미래값을 버리면 서비스가 `deadline`을 볼 틈이 없어 이 1초를 둔다(시험 `shutdown_gives_up_after_the_grace_and_tells_the_service`).
    - 종료 신호: Ctrl+C. Unix는 SIGTERM도. Windows는 콘솔 닫기·로그오프·시스템 종료와 Ctrl+Break도. Windows가 콘솔 닫기 뒤 프로세스를 끝내기 전 주는 시간은 몇 초뿐이라, 유예가 그보다 길어도 그 안에서 잘린다. 종료 신호로 멈추는 동안 또 온 신호는 듣지 않는다: Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. 그 밖의 까닭으로 멈추는 동안 온 신호는 어디서나 무시한다.
    - 시험용 `run_until(미래값)`은 신호 대신 받은 미래값으로 멈춘다. 끝나기 전에 버려지면 `stop`을 부르지 못하므로 `stopping` 토큰만 취소한다.
    - 실패 정책은 서비스마다 `OnFailure::StopHost`(기본, .NET 6 이후 기본과 같음) 또는 `Ignore`다. 실패로 멈추면 `run`은 `Err`, 실행 파일은 종료 코드 1이다. 멈추는 동안 `StopHost` 서비스가 띄운 일이 실패해도(마지막 비우기 등) 같다. 단 앱이 `stop_with`로 0이 아닌 코드를 정한 뒤면 실패는 기록만 하고 그 코드로 끝난다. 띄운 일이 `Ok`로 끝나는 것은 실패가 아니라서 호스트는 계속 돈다(.NET과 같음). 일이 끝나면 앱을 멈춰야 하는 서비스는 `cx.lifetime().stop_with(..)`를 부른다.
@@ -61,7 +61,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - 출력은 기본 표준 출력이다. `.log_writer(writer)`로 바꾸면 그 writer로 색 없이 쓴다. 파일과 돌려 쓰기는 앱이 고른 라이브러리가 맡는다. 서비스로 도는 앱과 컨테이너로 도는 앱이 다르므로 호스트는 돌려 쓰기 정책을 정하지 않는다.
    - 경로·크기 한도·남길 개수를 설정에서 고르려면 `.log_writer_from(|cx| { let o: 앱옵션 = cx.options()?; Ok(writer) })`를 쓴다. 설정 계층을 다 읽은 뒤 등록 단계 전에 한 번 부르고, `Err`면 시작을 거부한다.
    - `tracing_appender::non_blocking`처럼 guard를 주는 writer는 `.log_writer_with_guard(|cx| Ok(non_blocking(file)))`로 넘긴다. 호스트가 guard를 쥐고 있다가 `run`이 마지막 기록("application stopped")을 남긴 뒤에 버린다. 버린 뒤 `main`이 남기는 기록은 그 writer로 가지 않는다. 그것까지 남겨야 하면 `.log_writer_from`으로 writer만 넘기고 guard는 `main`이 쥔다.
-6. **조립과의 관계**: 서비스는 필요한 것(포트 어댑터, 옵션)을 등록 단계에서 생성자로 받는다. 호스트에서 꺼내지 않는다. 앱의 조립과 호스트를 잇는 곳은 등록 단계 하나다. 등록 순서가 곧 시작 순서이므로, 남이 기대는 서비스를 먼저 등록한다. 예: 큐 배달을 요청 수신보다 먼저 등록하면 배달이 먼저 준비되고, 멈출 때는 수신이 먼저 멈춘 뒤 배달이 큐를 비운다.
+6. **조립과의 관계**: 서비스는 필요한 것(포트 어댑터, 옵션)을 등록 단계에서 생성자로 받는다. 호스트에서 꺼내지 않는다. 앱의 조립과 호스트를 잇는 곳은 등록 단계 하나다. 등록 순서가 곧 시작 순서이므로, 남이 기대는 서비스를 먼저 등록한다. 예: 큐 배달을 요청 수신보다 먼저 등록하면 배달이 먼저 준비되고, 멈출 때는 수신이 먼저 멈춘 뒤 배달이 큐를 비운다(배달은 `stopping`이 취소된 뒤 남은 것을 비우고 끝낸다).
 
 ### .NET Generic Host 대응표
 
@@ -69,11 +69,11 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
 |---|---|---|
 | `Host.CreateApplicationBuilder(args)` / `HostBuilder` | `Host::builder(이름).args(..)` | 옮김 |
 | `IHostedService.StartAsync/StopAsync(CancellationToken)` | `HostedService::start/stop` + `StartContext.stopping`·`StopContext.deadline` | 옮김. Rust에는 예외가 없어 `Result` |
-| `BackgroundService.ExecuteAsync(stoppingToken)` | `host::background(이름, \|stopping\| ..)` | 옮김 |
+| `BackgroundService.ExecuteAsync(stoppingToken)` | `host::background(이름, \|stopping\| ..)` | 옮김. 토큰이 자기 차례(`StopAsync`)에 취소되는 것도 같다 |
 | `BackgroundServiceExceptionBehavior`(StopHost/Ignore) | `OnFailure::StopHost`(기본)/`Ignore`, 서비스마다 | 옮김. .NET은 호스트 전체에 하나, 여기는 서비스마다(배달 워커는 멈춤, 부가 워커는 무시처럼 나눌 수 있게) |
 | 시작 순서대로 시작, 역순 멈춤 | 같음 | 옮김 |
 | `HostOptions.ShutdownTimeout`(기본 30초) | `host.shutdown_timeout_secs`(기본 10초) | 옮김. 기본값만 다르다 |
-| `IHostApplicationLifetime`(Started/Stopping/Stopped, `StopApplication`) | `Lifetime`(`stop_application`), `StartContext::stopping` 토큰 | Started/Stopped 알림은 버림. 로그 줄로 충분하다 |
+| `IHostApplicationLifetime`(Started/Stopping/Stopped, `StopApplication`) | `Lifetime`(`stop_application`), 없음 | Started/Stopping/Stopped 알림은 버림. 로그 줄로 충분하다. `StartContext::stopping`은 호스트 전체가 아니라 그 서비스의 차례를 알린다 |
 | `IConfiguration` 계층(appsettings.json → .{Env}.json → 환경 변수 → 명령줄) | 같은 순서, `config` 크레이트 | 옮김. 사용자 비밀(user secrets)·Key Vault는 버림 |
 | `IHostEnvironment.EnvironmentName`, `DOTNET_ENVIRONMENT` | `Environment`, `APP_ENVIRONMENT`/`--environment` | 옮김 |
 | `IOptions<T>` + `ValidateOnStart` | `Options` 트레이트 + `cx.options::<T>()`(등록 단계에서 바로 검증) | 옮김. 다시 읽기(`IOptionsMonitor`)는 버림. 설정이 바뀌면 다시 띄운다 |

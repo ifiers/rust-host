@@ -120,8 +120,8 @@ impl Host {
     ///    사슬로 고를 수도 있다. 누구든 0이 아닌 코드를 먼저 정했으면 그 뒤의 시작 실패는 기록만 한다.
     /// 2. `application started`를 남기고 `shutdown`, `StopHost` 서비스의 실패,
     ///    [`Lifetime::stop_application`] 가운데 먼저 온 것을 기다린다.
-    /// 3. 모든 서비스의 멈춤 토큰을 취소하고, 역순으로 `stop`, 띄운 일을 기다린다. 이 전체에
-    ///    유예가 있고, 넘으면 `deadline`을 취소하고 못 멈춘 서비스와 일을 `warn`으로 남긴 뒤 돌아온다.
+    /// 3. 역순으로 한 서비스씩 멈춤 토큰을 취소하고 `stop`을 기다린 뒤, 띄운 일을 기다린다. 이 전체에
+    ///    유예가 있고, 넘으면 남은 멈춤 토큰과 `deadline`을 모두 취소하고 못 멈춘 서비스와 일을 `warn`으로 남긴 뒤 돌아온다.
     ///    그 사이 `StopHost` 서비스가 띄운 일이 실패하면(마지막 비우기 등) 신호로 멈췄어도 `Err`다.
     ///    앱이 [`Lifetime::stop_with`]로 0이 아닌 코드를 정했으면 기록만 하고 그 코드를 둔다.
     ///
@@ -151,13 +151,14 @@ impl Host {
         });
         let stop = self.lifetime.stop.clone();
         let entries = std::mem::take(&mut self.entries);
-        let mut started: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut started: Vec<Started> = Vec::with_capacity(entries.len());
         let mut ended_early = None;
         for entry in entries {
             let name = entry.service.name().to_owned();
+            let stopping = root.child_token();
             let cx = StartContext {
                 service: name.clone(),
-                stopping: root.child_token(),
+                stopping: stopping.clone(),
                 tracker: tracker.clone(),
                 running: running.clone(),
                 failures: failures_tx.clone(),
@@ -179,9 +180,11 @@ impl Host {
                 ending = wait_ending(shutdown.as_mut(), &stop, &mut failures) => Err(ending),
             };
             match started_or_ended {
-                Ok(Ok(())) => started.push(entry),
+                Ok(Ok(())) => started.push(Started { entry, stopping }),
                 Ok(Err(error)) => {
                     tracing::error!(service = %name, error = %crate::chain(error.as_ref()), "service failed to start");
+                    // `stop`을 부르지 않으므로, 시작하다 띄운 일에는 여기서 멈추라고 알린다.
+                    stopping.cancel();
                     // 이 서비스와 시작하지 않을 서비스는 여기서 버려진다. 멈출 때까지 쥐고 있으면, 그들이
                     // 쥔 것(채널의 보내는 쪽 등)이 사라지기를 기다리는 앞의 워커가 끝나지 못한다.
                     ended_early = Some(Ending::NotStarted {
@@ -193,7 +196,7 @@ impl Host {
                 Err(ending) => {
                     tracing::warn!(service = %name, "stopping before this service finished starting");
                     // 시작 중에 잡은 것(연 자원, 띄운 일)을 놓게 이 서비스도 멈춘다.
-                    started.push(entry);
+                    started.push(Started { entry, stopping });
                     ended_early = Some(ending);
                     break;
                 }
@@ -251,8 +254,7 @@ impl Host {
         };
 
         tracing::info!("application stopping");
-        root.cancel();
-        stop_all(started, &tracker, &running, self.shutdown_timeout).await;
+        stop_all(started, &root, &tracker, &running, self.shutdown_timeout).await;
         // 멈추는 동안(마지막 비우기 등) 실패한 일도 정책대로 다룬다. 먼저 온 실패가 이긴다.
         // 앱이 `stop_with`로 0이 아닌 코드를 정했으면 그 코드가 남는다(실패는 기록만).
         let failed_late = failed_while_stopping(&mut failures);
@@ -279,16 +281,24 @@ impl From<Failure> for HostError {
 /// 유예가 다 된 뒤(`deadline` 취소) 서비스가 서둘러 끝낼 시간. 이것도 넘으면 기다리지 않는다.
 pub(crate) const HURRY: Duration = Duration::from_secs(1);
 
-/// 역순으로 멈추고 띄운 일을 기다린다. 전체에 유예가 있다.
+/// 시작에 들어간 서비스와 그 멈춤 토큰(`root`의 자식).
+struct Started {
+    entry: Entry,
+    stopping: CancellationToken,
+}
+
+/// 역순으로 한 서비스씩 멈춤 토큰을 취소하고 `stop`을 부른 뒤, 띄운 일을 기다린다. 앞 서비스는 뒤
+/// 서비스의 `stop`이 끝날 때까지 멈추라는 말을 듣지 않는다. 전체에 유예가 있다.
 ///
-/// 유예가 다 되면 `deadline`을 취소해 서비스에 서두르라고 알리고 [`HURRY`]만큼 더 기다린 뒤, 그래도
+/// 유예가 다 되면 차례가 오지 않은 것까지 멈춤 토큰을 모두 취소하고, `deadline`을 취소해 서비스에 서두르라고 알리고 [`HURRY`]만큼 더 기다린 뒤, 그래도
 /// 못 멈춘 서비스와 안 끝난 일(`서비스/일`)을 `warn`으로 남기고 돌아온다(남은 비동기 일은 런타임이 끝날 때 버려진다.
 /// `spawn_blocking`으로 띄운 일은 런타임이 끝나기를 기다린다).
 ///
 /// 서비스에 자기 멈춤 마감(`ServiceOptions::stop_timeout`)이 있으면 그 서비스의 `deadline`만 먼저
 /// 취소하고 [`HURRY`]만큼 더 기다린 뒤, 그래도 안 끝나면 `warn`을 남기고 다음 서비스로 간다.
 async fn stop_all(
-    mut started: Vec<Entry>,
+    mut started: Vec<Started>,
+    root: &CancellationToken,
     tracker: &TaskTracker,
     running: &Running,
     grace: Duration,
@@ -297,12 +307,17 @@ async fn stop_all(
     let pending: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(
         started
             .iter()
-            .map(|entry| entry.service.name().to_owned())
+            .map(|started| started.entry.service.name().to_owned())
             .collect(),
     );
     let stopping = async {
-        while let Some(mut entry) = started.pop() {
+        while let Some(Started {
+            mut entry,
+            stopping,
+        }) = started.pop()
+        {
             let name = entry.service.name().to_owned();
+            stopping.cancel();
             let own = deadline.child_token();
             let cx = StopContext {
                 deadline: own.clone(),
@@ -345,6 +360,7 @@ async fn stop_all(
     if tokio::time::timeout(grace, &mut stopping).await.is_ok() {
         return;
     }
+    root.cancel();
     deadline.cancel();
     tracing::warn!(
         grace_secs = grace.as_secs(),

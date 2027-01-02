@@ -19,9 +19,11 @@ use crate::{BoxError, BoxFuture};
 ///
 /// - `start`는 준비될 때까지 기다렸다 돌아온다(읽기 모델 만들기, 연결 열기). 오래 도는 일은
 ///   [`StartContext::spawn`]으로 띄운다. `Err`면 호스트가 시작을 멈추고 이미 시작한 것을 역순으로 멈춘다.
-/// - `stop`은 새 일을 받지 않고 진행 중인 일을 마친다. [`StopContext::deadline`]이 취소되면(전체
-///   유예나 이 서비스의 멈춤 마감이 다 됨) 서두른다. 시작 중에 종료 신호가 오면 `start`가 끝나지
-///   않은 채 `stop`이 불린다: 시작 중 무엇을 잡았든(또는 아무것도 안 잡았어도) 견디게 짠다.
+/// - `stop`은 새 일을 받지 않고 진행 중인 일을 마친다. 역순으로 한 서비스씩 부르므로 걸린 시간이
+///   더해진다. 오래 걸릴 수 있으면 [`ServiceOptions::stop_timeout`]으로 전체 유예를 다 쓰지 않게 한다.
+///   [`StopContext::deadline`]이 취소되면(전체 유예나 이 서비스의 멈춤 마감이 다 됨) 서두른다.
+///   시작 중에 종료 신호가 오면 `start`가 끝나지 않은 채 `stop`이 불린다: 시작 중 무엇을 잡았든(또는
+///   아무것도 안 잡았어도) 견디게 짠다.
 pub trait HostedService: Send + 'static {
     /// 기록에 쓰는 이름.
     fn name(&self) -> &str;
@@ -182,7 +184,8 @@ pub struct StartContext {
 }
 
 impl StartContext {
-    /// 이 서비스의 멈춤 토큰(호스트 토큰의 자식). 호스트가 멈추기 시작하면 취소된다.
+    /// 이 서비스의 멈춤 토큰. 호스트가 멈출 때 이 서비스의 차례가 오면(`stop`을 부르기 직전에) 취소된다.
+    /// 나중에 등록한 서비스의 `stop`이 모두 끝난 뒤다. 전체 유예가 다 되면 차례와 상관없이 취소된다.
     pub fn stopping(&self) -> CancellationToken {
         self.stopping.clone()
     }
@@ -194,6 +197,10 @@ impl StartContext {
 
     /// 오래 도는 일을 띄운다. `Err`를 내거나 panic하면 이 서비스의 실패 정책대로 한다(panic 글이
     /// 실패에 실린다). 호스트는 멈출 때 띄운 일이 모두 끝나기를(유예 안에서) 기다린다.
+    ///
+    /// 이 서비스의 `stop`이 기다리지 않은 일은, 먼저 등록한 서비스가 멈추는 동안에도 돌 수 있다. 그 일이
+    /// 끝난 뒤에 앞 서비스가 멈춰야 하면 `stop`에서 손잡이를 기다린다([`background`]는 그렇게 한다).
+    ///
     /// 돌려준 손잡이를 `abort`하면 그 일 자체가 멈춘다(실패로 치지 않는다).
     pub fn spawn<F>(&self, task: &str, future: F) -> JoinHandle<()>
     where
@@ -264,10 +271,13 @@ pub struct Background<F> {
 
 /// 멈춤 토큰을 받는 비동기 함수 하나를 서비스로 만든다.
 ///
+/// 토큰은 나중에 등록한 서비스가 모두 멈춘 뒤에 취소되고, 먼저 등록한 서비스는 이 함수가 끝난 뒤에
+/// 멈춘다. 뒤 서비스가 멈추면서 넣은 일까지 처리하려면, 토큰이 취소된 뒤 남은 것을 비우고 끝낸다.
+///
 /// ```ignore
 /// services.add(host::background("outbox-pump", |stopping| async move {
 ///     while !stopping.is_cancelled() { pump_once().await?; }
-///     Ok(())
+///     pump_rest().await // 뒤 서비스가 멈추면서 넣은 것까지
 /// }));
 /// ```
 pub fn background<F, Fut>(name: &str, run: F) -> Background<F>
@@ -306,7 +316,7 @@ where
             let Some(task) = self.task.take() else {
                 return Ok(());
             };
-            // 멈춤 토큰은 호스트가 이미 취소했다. 일이 끝나기를 유예 안에서 기다린다.
+            // 멈춤 토큰은 호스트가 `stop` 직전에 취소했다. 일이 끝나기를 유예 안에서 기다린다.
             let deadline = cx.deadline();
             tokio::select! {
                 biased; // 마감이 이미 지났어도 일이 끝났으면 끝난 것이다.
