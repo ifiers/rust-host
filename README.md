@@ -117,7 +117,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 나중에 등록한 서비스부터 하나씩 멈춘다. 서비스의 멈춤 토큰(`stopping`)은 자기 차례에 취소되고, 그 서비스의 `stop`이 끝나야 다음 서비스의 차례가 온다. 그래서 큐 배달을 요청 수신보다 먼저 등록하면, 수신이 마지막 요청을 마칠 때까지 배달이 일하고, 그 뒤 남은 것을 비우고 끝난다.
 
 - 멈추는 시간은 서비스별로 더해진다. 한 서비스가 전체 유예(`host.shutdown_timeout_secs`)를 다 쓰지 않게, 오래 걸릴 수 있는 서비스는 `services.add_with(서비스, ServiceOptions::default().stop_timeout(..))`로 마감을 정한다.
-- 전체 유예가 다 되면 차례가 오지 않은 서비스까지 모두 멈추라고 알리고 1초 더 기다린 뒤 돌아온다.
+- 전체 유예가 다 되면 순서를 지키지 않고 남은 서비스를 한꺼번에 멈추며, 1초 더 기다린 뒤 돌아온다.
 - `StartContext::spawn`으로 직접 띄운 일은 그 서비스의 `stop`이 기다려야 순서가 지켜진다. `host::background`는 스스로 기다린다.
 
 ## 설정
@@ -148,7 +148,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - `host.shutdown_timeout_secs`가 정수가 아니다.
 - 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
 - 환경 이름이 비었거나 앞뒤에 공백이 있다. 또는 `APP__ENVIRONMENT`라고 적었다(밑줄은 하나다).
-- `appsettings*.json`이 있지만 읽을 수 없거나, `.content_root(폴더)`로 준 폴더가 없다.
+- `appsettings*.json`이 있지만 읽을 수 없거나 UTF-8이 아니다. 또는 `.content_root(폴더)`로 준 폴더가 없다.
 - 한 파일 안에서, 환경 변수끼리, 또는 명령줄끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`).
 
 기록은 표준 출력으로 나간다. 터미널이면 색을 쓰고, 환경 변수 `NO_COLOR`가 있으면 쓰지 않는다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.

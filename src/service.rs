@@ -24,6 +24,8 @@ use crate::{BoxError, BoxFuture};
 ///   [`StopContext::deadline`]이 취소되면(전체 유예나 이 서비스의 멈춤 마감이 다 됨) 서두른다.
 ///   시작 중에 종료 신호가 오면 `start`가 끝나지 않은 채 `stop`이 불린다: 시작 중 무엇을 잡았든(또는
 ///   아무것도 안 잡았어도) 견디게 짠다.
+/// - `start`가 `Err`를 돌려주면 이 서비스의 `stop`은 불리지 않는다. 그때까지 잡은 것은 `Err`를 돌려주기
+///   전에 스스로 놓거나 `Drop`에 맡긴다. [`StartContext::spawn`]으로 띄운 일의 멈춤 토큰은 취소된다.
 pub trait HostedService: Send + 'static {
     /// 기록에 쓰는 이름.
     fn name(&self) -> &str;
@@ -134,7 +136,7 @@ pub(crate) struct Failure {
     pub(crate) on_failure: OnFailure,
 }
 
-/// 띄워서 아직 안 끝난 일의 이름(`서비스/일`). 유예가 지났을 때 무엇이 남았는지 기록하려고 둔다.
+/// 아직 안 끝난 것의 이름: 띄운 일(`서비스/일`)이나 멈추지 못한 서비스. 유예가 지났을 때 무엇이 남았는지 기록하려고 둔다.
 #[derive(Clone, Default)]
 pub(crate) struct Running(Arc<Mutex<Vec<String>>>);
 
@@ -144,7 +146,7 @@ impl Running {
     }
 
     /// 이름을 올린다. 돌려준 것을 버리면 내린다.
-    fn enter(&self, name: String) -> RunningTask {
+    pub(crate) fn enter(&self, name: String) -> RunningTask {
         self.lock().push(name.clone());
         RunningTask {
             running: self.clone(),
@@ -157,7 +159,7 @@ impl Running {
     }
 }
 
-struct RunningTask {
+pub(crate) struct RunningTask {
     running: Running,
     name: String,
 }
@@ -167,7 +169,7 @@ impl Drop for RunningTask {
         let mut names = self.running.lock();
         // 이름이 같은 일이 여럿이면 하나만 내린다.
         if let Some(at) = names.iter().position(|name| *name == self.name) {
-            names.swap_remove(at);
+            names.remove(at);
         }
     }
 }
@@ -273,6 +275,8 @@ pub struct Background<F> {
 ///
 /// 토큰은 나중에 등록한 서비스가 모두 멈춘 뒤에 취소되고, 먼저 등록한 서비스는 이 함수가 끝난 뒤에
 /// 멈춘다. 뒤 서비스가 멈추면서 넣은 일까지 처리하려면, 토큰이 취소된 뒤 남은 것을 비우고 끝낸다.
+/// 멈춤 마감이나 전체 유예가 다 된 것은 이 함수에 알리지 않는다. 그것을 보고 서둘러야 하면
+/// [`HostedService`]를 구현해 [`StopContext::deadline`]을 본다.
 ///
 /// ```ignore
 /// services.add(host::background("outbox-pump", |stopping| async move {
@@ -311,18 +315,15 @@ where
         })
     }
 
-    fn stop<'a>(&'a mut self, cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+    fn stop<'a>(&'a mut self, _cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
             let Some(task) = self.task.take() else {
                 return Ok(());
             };
-            // 멈춤 토큰은 호스트가 `stop` 직전에 취소했다. 일이 끝나기를 유예 안에서 기다린다.
-            let deadline = cx.deadline();
-            tokio::select! {
-                biased; // 마감이 이미 지났어도 일이 끝났으면 끝난 것이다.
-                _ = task => Ok(()),
-                () = deadline.cancelled() => Err("did not stop before the deadline".into()),
-            }
+            // 멈춤 토큰은 호스트가 `stop` 직전에 취소했다. 언제까지 기다릴지는 호스트가 정한다(마감 뒤
+            // 1초까지). 마감을 여기서 보면 그 1초를 쓰지 못한다.
+            let _ = task.await;
+            Ok(())
         })
     }
 }

@@ -571,7 +571,14 @@ fn layered_config(
         let path = root.join(name);
         // `required(false)`는 읽지 못하는 파일(권한, 잠금)도 없는 것으로 친다. 정말 없을 때만 건너뛴다.
         match std::fs::read(&path) {
-            Ok(_) => {
+            Ok(bytes) => {
+                // `config`는 틀린 바이트를 U+FFFD로 바꾸어 깨진 값을 읽는다.
+                if let Err(e) = std::str::from_utf8(&bytes) {
+                    return Err(HostError::Config(format!(
+                        "{} is not UTF-8: {e}",
+                        path.display()
+                    )));
+                }
                 let file = File::from(path).format(FileFormat::Json);
                 // `config`는 파일의 맨 위 키도 경로(`a.b`)로 읽는다.
                 reject_overlap(file.collect().map_err(config_error)?.into_keys())?;
