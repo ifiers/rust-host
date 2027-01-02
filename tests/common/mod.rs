@@ -30,6 +30,22 @@ impl Write for Captured {
     }
 }
 
+/// 일어난 일을 차례로 적는다.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    /// 한 줄 적는다.
+    pub fn push(&self, line: impl Into<String>) {
+        self.0.lock().expect("lock").push(line.into());
+    }
+
+    /// 지금까지 적은 것.
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().expect("lock").clone()
+    }
+}
+
 /// 비어 있는 새 설정 폴더(`target/tmp` 아래). 부를 때마다 다른 폴더다. 이름이 같아도 함께 도는 시험이
 /// 서로의 폴더를 지우지 않는다.
 pub fn empty_root(name: &str) -> PathBuf {

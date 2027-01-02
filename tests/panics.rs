@@ -5,10 +5,9 @@
 mod common;
 
 use std::error::Error as _;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::empty_root;
+use common::{Log, empty_root};
 use host::{
     BoxError, BoxFuture, Host, HostError, HostedService, ServiceOptions, StartContext, StopContext,
 };
@@ -68,18 +67,6 @@ struct PanicOnDrop(&'static str);
 impl Drop for PanicOnDrop {
     fn drop(&mut self) {
         panic!("{} bug", self.0);
-    }
-}
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
-
-impl Log {
-    fn push(&self, line: String) {
-        self.0.lock().expect("lock").push(line);
-    }
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut self.0.lock().expect("lock"))
     }
 }
 
@@ -213,7 +200,7 @@ async fn a_panic_in_start_is_a_failed_start() {
             .await;
 
         assert_start_failed(result, "panicked: boom bug");
-        let mut lines = log.take();
+        let mut lines = log.lines();
         // 띄운 일은 바로 멈추라는 말을 듣는다. 앞 서비스의 멈춤과 순서를 정하지 않는다.
         let told = lines
             .iter()
@@ -238,7 +225,7 @@ async fn a_panic_in_start_does_not_change_the_exit_code_the_app_chose() {
 
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(lifetime.exit_code(), 76);
-        assert!(log.take().contains(&"stop a".to_owned()));
+        assert!(log.lines().contains(&"stop a".to_owned()));
     }
 }
 
@@ -267,7 +254,7 @@ async fn a_panic_in_stop_gives_the_turn_to_the_next_service() {
 
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(lifetime.exit_code(), code.unwrap_or(0));
-            assert_eq!(log.take()[3..], ["stop c", "stop boom", "stop a"]);
+            assert_eq!(log.lines()[3..], ["stop c", "stop boom", "stop a"]);
             assert!(began.elapsed() < Duration::from_secs(1));
         }
     }
@@ -288,7 +275,7 @@ async fn a_panic_in_stop_does_not_hide_why_the_host_stopped() {
         .await;
 
     assert_start_failed(result, "cannot start");
-    assert_eq!(log.take()[3..], ["stop z", "stop a"]);
+    assert_eq!(log.lines()[3..], ["stop z", "stop a"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -301,7 +288,10 @@ async fn a_start_that_panics_when_it_is_dropped_does_not_cut_the_stop() {
         .await;
 
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(log.take(), ["start a", "start boom", "stop boom", "stop a"]);
+    assert_eq!(
+        log.lines(),
+        ["start a", "start boom", "stop boom", "stop a"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -315,7 +305,7 @@ async fn a_stop_that_panics_at_or_after_its_deadline_gives_the_turn_to_the_next_
         let result = host(&log, &services, options).run_until(async {}).await;
 
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(log.take()[2..], ["stop boom", "stop a"]);
+        assert_eq!(log.lines()[2..], ["stop boom", "stop a"]);
         assert_eq!(began.elapsed().as_secs(), seconds);
     }
 }
@@ -337,7 +327,7 @@ async fn panics_after_the_grace_do_not_keep_the_others_from_stopping() {
 
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
-        log.take()[4..],
+        log.lines()[4..],
         ["stop stuck", "stop await", "stop call", "stop a"]
     );
     assert_eq!(began.elapsed().as_secs(), 11);
@@ -365,7 +355,7 @@ async fn a_start_error_or_panic_value_that_panics_does_not_cut_the_stop() {
                 std::mem::forget(error); // 버리면 panic하는 오류다.
             }
         }
-        assert_eq!(log.take()[2..], ["stop a"]);
+        assert_eq!(log.lines()[2..], ["stop a"]);
     }
 }
 
@@ -381,6 +371,6 @@ async fn an_ignored_task_error_that_panics_does_not_end_the_host() {
         .await;
 
     assert!(result.is_ok(), "{result:?}");
-    assert_eq!(log.take()[2..], ["stop boom", "stop a"]);
+    assert_eq!(log.lines()[2..], ["stop boom", "stop a"]);
     assert_eq!(began.elapsed().as_secs(), 5);
 }

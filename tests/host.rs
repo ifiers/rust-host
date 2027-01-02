@@ -8,24 +8,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::empty_root;
+use common::{Log, empty_root};
 use host::{
     BoxError, BoxFuture, CancellationToken, Host, HostError, HostedService, OnFailure, Options,
     ServiceOptions, StartContext, StopContext, background,
 };
 use serde::Deserialize;
-
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
-
-impl Log {
-    fn push(&self, line: impl Into<String>) {
-        self.0.lock().expect("lock").push(line.into());
-    }
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().expect("lock").clone()
-    }
-}
 
 /// 시작·멈춤을 적는 서비스. `fail_start`면 시작에 실패하고, `stop_takes`만큼 멈춤에 걸린다.
 struct Probe {
@@ -1413,25 +1401,29 @@ fn environment_variables_that_mean_the_same_key_refuse_to_start() {
 }
 
 #[test]
-fn within_a_layer_the_last_spelling_of_a_key_wins_every_time() {
-    // 해시 순서에 맡기면 실행마다 달라지므로 여러 번 본다.
-    let see = |builder: host::HostBuilder| {
-        builder
-            .configure_services(|cx, _| {
-                assert_eq!(cx.get_string("list[0]").as_deref(), Some("last"));
-                Ok(())
-            })
-            .build()
-            .expect("host builds");
-    };
-    for _ in 0..32 {
-        see(builder("spelling-args").args(["--list[0]=first", "--list[00]=last"]));
-        see(builder("spelling-defaults")
-            .default_value("list[0]", "first")
-            .default_value("list[00]", "last"));
-        see(builder("spelling-env")
-            .env_vars([("APP__LIST[00]", "first"), ("APP__LIST[0]", "last")]));
+fn an_array_index_has_only_one_spelling() {
+    // 철자가 여럿이면 같은 자리를 두 번 적어도 알아채지 못한다.
+    for index in ["[00]", "[-1]", "[ 0 ]"] {
+        let key = format!("list{index}");
+        for result in [
+            builder("index-args").args([format!("--{key}=a")]).build(),
+            builder("index-default").default_value(&key, "a").build(),
+            builder("index-env")
+                .env_vars([(format!("APP__LIST{index}"), "a")])
+                .build(),
+            build_with_file("index-file", &format!(r#"{{ "{key}": "a" }}"#)),
+        ] {
+            let error = result.err().expect(index);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains(&key), "{error}");
+        }
     }
+    // 키로 읽지 않는 이름은 파일에 있어도 된다.
+    build_with_file(
+        "index-none",
+        r#"{ "$schema": "x", "note [draft]": 1, "list[10]": 2 }"#,
+    )
+    .expect("nothing to refuse");
 }
 
 #[test]
