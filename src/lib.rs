@@ -1,17 +1,31 @@
 //! 앱 수명 호스트. .NET Generic Host(`Microsoft.Extensions.Hosting`)를 옮겼다(ADR 0004).
 //!
-//! ```ignore
+//! ```no_run
+//! # use host::{BoxError, Host, HostError};
+//! # #[derive(Clone)]
+//! # struct Queue;
+//! # impl Queue { fn connect(_: &AppOptions) -> Result<Self, BoxError> { Ok(Self) } }
+//! # #[derive(serde::Deserialize)]
+//! # struct AppOptions {}
+//! # impl host::Options for AppOptions { const SECTION: &'static str = "app"; }
+//! # fn relay(_: Queue) -> impl host::HostedService { host::background("relay", |_| async { Ok(()) }) }
+//! # fn worker(_: Queue, _: &AppOptions) -> impl host::HostedService + use<> {
+//! #     host::background("worker", |_| async { Ok(()) })
+//! # }
+//! # async fn app(args: Vec<String>) -> Result<(), HostError> {
 //! let host = Host::builder("app")
 //!     .args(args)                                            // 명령줄. `env::args`는 유니코드가 아니면 panic
 //!     .configure_services(|cx, services| {
 //!         let options: AppOptions = cx.options()?;          // 묶고 검증(틀리면 시작 거부)
-//!         let queue = Queue::connect(&options)?;            // 서비스가 쓸 것은 여기서 만들어 넘긴다
-//!         services.add(Relay::new(queue.clone()));           // 등록 순서 = 시작 순서
-//!         services.add(Worker::new(queue, &options));        // 앱의 일(워커, 배치, 수신기)
+//!         let queue = Queue::connect(&options)              // 서비스가 쓸 것은 여기서 만들어 넘긴다
+//!             .map_err(HostError::Services)?;
+//!         services.add(relay(queue.clone()));                // 등록 순서 = 시작 순서
+//!         services.add(worker(queue, &options));             // 앱의 일(워커, 배치, 수신기)
 //!         Ok(())
 //!     })
 //!     .build()?;                                             // 설정 → 로깅 → 등록
 //! host.run().await                                           // 신호까지 돌고, 역순으로 멈춘다
+//! # }
 //! ```
 //!
 //! - 설정 계층: 기본값 → `appsettings.json` → `appsettings.<환경>.json` → 환경 변수
@@ -49,8 +63,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 서비스가 돌려주는 오류.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// 호스트를 만들거나 돌리다 난 실패.
+/// 호스트를 만들거나 돌리다 난 실패. `Display`는 원인을 싣지 않으므로, 찍는 쪽은
+/// [`std::error::Error::source`] 사슬까지 찍는다.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HostError {
     /// 설정을 읽지 못했다(파일 모양, 명령줄, 로깅 지시문).
     Config(String),
@@ -61,8 +77,9 @@ pub enum HostError {
         /// 까닭.
         reason: String,
     },
-    /// 등록 단계(`configure_services`)가 실패했다.
-    Services(String),
+    /// 등록 단계(`configure_services`)가 실패했다. 닫힘이 원인 오류를 담아 돌려준다.
+    /// 원인은 [`std::error::Error::source`]로 꺼낸다.
+    Services(BoxError),
     /// 서비스가 시작하지 못했다. 이미 시작한 서비스는 역순으로 멈췄다.
     /// 원인은 [`std::error::Error::source`]로 꺼낸다(영구·일시 실패를 가를 때).
     Start {
@@ -100,8 +117,8 @@ impl fmt::Display for HostError {
             Self::Options { section, reason } => {
                 write!(f, "bad options in section `{section}`: {reason}")
             }
-            Self::Services(why) => write!(f, "cannot register services: {why}"),
             // 원인은 `source`로 낸다(사슬을 찍는 쪽이 두 번 찍지 않게).
+            Self::Services(_) => f.write_str("cannot register services"),
             Self::Start { service, .. } => write!(f, "service `{service}` failed to start"),
             Self::ServiceFailed { service, task, .. } => {
                 write!(f, "service `{service}` failed in task `{task}`")
@@ -111,7 +128,7 @@ impl fmt::Display for HostError {
 }
 
 /// 오류와 그 원인 사슬을 한 줄로(`바깥: 안쪽: ..`). 기록에 원인까지 남긴다.
-pub(crate) fn chain(error: &BoxError) -> String {
+pub(crate) fn chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut line = error.to_string();
     let mut cause = error.source();
     while let Some(inner) = cause {
@@ -124,8 +141,10 @@ pub(crate) fn chain(error: &BoxError) -> String {
 impl std::error::Error for HostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start { error, .. } | Self::ServiceFailed { error, .. } => Some(error.as_ref()),
-            _ => None,
+            Self::Services(error)
+            | Self::Start { error, .. }
+            | Self::ServiceFailed { error, .. } => Some(error.as_ref()),
+            Self::Config(_) | Self::Options { .. } => None,
         }
     }
 }

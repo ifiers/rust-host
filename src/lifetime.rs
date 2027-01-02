@@ -35,7 +35,7 @@ impl Lifetime {
 
     /// 까닭과 종료 코드를 정해 멈춘다. 예: 다시 띄우기를 바라면 감시자와 약속한 코드.
     ///
-    /// 이미 멈추기로 했으면(먼저 온 요청, 종료 신호, 서비스 실패) 까닭·코드는 바뀌지 않는다.
+    /// 이미 멈추기로 했으면(먼저 온 요청, 종료 신호, 시작 실패, 서비스 실패) 까닭·코드는 바뀌지 않는다.
     /// 실행 파일이 1(실패)과 2(설정·옵션 오류)를 쓰므로 앱의 코드는 그와 겹치지 않게 고른다(예: 64 이상).
     pub fn stop_with(&self, reason: impl Into<String>, exit_code: u8) {
         self.settle(reason, exit_code);
@@ -50,7 +50,7 @@ impl Lifetime {
         });
     }
 
-    /// 앱이 정한 종료 코드. 앱이 요청하지 않고 멈췄으면(종료 신호) 0.
+    /// 앱이 정한 종료 코드. 앱이 요청하지 않고 멈췄으면 종료 신호는 0, 실패는 1.
     pub fn exit_code(&self) -> u8 {
         self.request.get().map_or(0, |request| request.exit_code)
     }
@@ -119,11 +119,15 @@ impl Host {
     ///    유예가 있고, 넘으면 `deadline`을 취소하고 못 멈춘 서비스를 `warn`으로 남긴 뒤 돌아온다.
     ///    그 사이 `StopHost` 서비스가 띄운 일이 실패하면(마지막 비우기 등) 신호로 멈췄어도 `Err`다.
     ///    앱이 [`Lifetime::stop_with`]로 0이 아닌 코드를 정했으면 기록만 하고 그 코드를 둔다.
+    ///
+    /// 돌려준 미래값을 끝나기 전에 버리면(`timeout`, `select!`) 모든 서비스의 멈춤 토큰만 취소한다.
+    /// `stop`은 부르지 않고 띄운 일도 기다리지 않는다.
     pub async fn run_until(
         mut self,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), HostError> {
         let root = CancellationToken::new();
+        let _stop_workers_if_dropped = root.clone().drop_guard();
         let tracker = TaskTracker::new();
         // 상한 없는 채널의 예외: 띄운 일 하나가 많아야 한 번 보내므로 쌓이는 수가 띄운 일 수에 묶인다.
         // 상한을 두면 실패 알림을 버리거나 일이 끝나지 못하고 막힌다.
@@ -145,13 +149,13 @@ impl Host {
                 lifetime: self.lifetime.clone(),
             };
             let mut entry = entry;
-            tracing::debug!(service = %name, "starting");
             // 시작이 오래 걸려도(마이그레이션, 원격 준비) 종료 신호·멈춤 요청·치명 실패를 듣는다.
             // 앞 서비스가 `stop_with`로 멈추기로 했으면 뒤는 시작하지 않는다.
             if stop.is_cancelled() {
                 ended_early = Some(Ending::Stop);
                 break;
             }
+            tracing::debug!(service = %name, "starting");
             // 곧 끝나는 시작은 끝까지 하고, 걸리는 동안 온 신호는 기다리지 않는다.
             let started_or_ended = tokio::select! {
                 biased;
@@ -161,7 +165,9 @@ impl Host {
             match started_or_ended {
                 Ok(Ok(())) => started.push(entry),
                 Ok(Err(error)) => {
-                    tracing::error!(service = %name, error = %crate::chain(&error), "service failed to start");
+                    tracing::error!(service = %name, error = %crate::chain(error.as_ref()), "service failed to start");
+                    // `run`이 `Err`라 실행 파일은 이 코드를 쓰지 않는다. 뒤늦은 요청을 막으려고 둔다.
+                    self.lifetime.settle("service failed to start", 1);
                     root.cancel();
                     stop_all(started, &tracker, self.shutdown_timeout).await;
                     // 돌려줄 오류는 시작 실패다. 멈추다 실패한 일은 기록만 남긴다.
@@ -288,7 +294,7 @@ async fn stop_all(mut started: Vec<Entry>, tracker: &TaskTracker, grace: Duratio
             match stopped {
                 Some(Ok(())) => {}
                 Some(Err(error)) => {
-                    tracing::warn!(service = %name, error = %crate::chain(&error), "service did not stop cleanly");
+                    tracing::warn!(service = %name, error = %crate::chain(error.as_ref()), "service did not stop cleanly");
                 }
                 None => tracing::warn!(service = %name, "service still stopping; moving on"),
             }
@@ -348,7 +354,7 @@ async fn first_fatal(failures: &mut mpsc::UnboundedReceiver<Failure>) -> Failure
                 tracing::error!(
                     service = %failure.service,
                     task = %failure.task,
-                    error = %crate::chain(&failure.error),
+                    error = %crate::chain(failure.error.as_ref()),
                     "service failed; stopping the host"
                 );
                 return failure;
@@ -357,7 +363,7 @@ async fn first_fatal(failures: &mut mpsc::UnboundedReceiver<Failure>) -> Failure
                 tracing::error!(
                     service = %failure.service,
                     task = %failure.task,
-                    error = %crate::chain(&failure.error),
+                    error = %crate::chain(failure.error.as_ref()),
                     "service failed; ignored by policy"
                 );
             }
@@ -373,7 +379,7 @@ fn failed_while_stopping(failures: &mut mpsc::UnboundedReceiver<Failure>) -> Opt
         tracing::error!(
             service = %failure.service,
             task = %failure.task,
-            error = %crate::chain(&failure.error),
+            error = %crate::chain(failure.error.as_ref()),
             "service failed while the host was stopping"
         );
         if failure.on_failure == OnFailure::StopHost {

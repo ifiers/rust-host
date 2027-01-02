@@ -6,6 +6,9 @@
 
 첫 버전. 라이선스는 `MIT OR Apache-2.0`이다.
 
+- `HostError`와 `OnFailure`는 `#[non_exhaustive]`다. 나열해 `match`할 때 `_` 갈래를 둔다.
+- `HostError::Services`는 원인 오류(`BoxError`)를 담고 `source`로 돌려준다. 글에는 원인이 나오지 않으므로 `source` 사슬까지 찍는다.
+
 알려진 문제:
 
 - 표준 출력이 막히면(읽지 않는 파이프) 기록을 남기는 스레드도 막혀, 종료 유예가 지나도 끝나지 않을 수 있다. 막히지 않는 writer를 `log_writer_with_guard`로 주면 피할 수 있다.

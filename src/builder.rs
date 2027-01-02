@@ -8,6 +8,7 @@ use std::time::Duration;
 use config::{Config, Environment as EnvSource, File, FileFormat};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -351,6 +352,8 @@ impl HostBuilder {
         let logging: LoggingOptions = cx.options()?;
         let mut log_guard = None;
         if self.logging {
+            // 틀린 지시문이면 writer를 만들기 전에 거부한다.
+            let filter = log_filter(&logging.level)?;
             let writer = match self.log_writer {
                 // 구독자가 이미 있으면 writer를 만들지 않는다(파일·쓰기 스레드를 헛되이 만들지 않게).
                 Some(_) if tracing::dispatcher::has_been_set() => {
@@ -364,12 +367,15 @@ impl HostBuilder {
                 }
                 None => None,
             };
-            init_logging(&logging.level, writer)?;
+            init_logging(filter, writer);
         }
 
         let mut services = Services::default();
         for configure in self.configure {
-            configure(&cx, &mut services)?;
+            // guard는 여기서 `Err`로 돌아가며 버려진다. 부른 쪽은 그 writer로 남길 수 없어 여기서 남긴다.
+            configure(&cx, &mut services).inspect_err(|error| {
+                tracing::error!(error = %crate::chain(error), "service registration failed");
+            })?;
         }
         tracing::info!(
             app = %self.name,
@@ -501,9 +507,12 @@ fn layered_config(
     builder.build().map_err(config_error)
 }
 
-fn init_logging(level: &str, writer: Option<BoxMakeWriter>) -> Result<(), HostError> {
-    let filter = tracing_subscriber::EnvFilter::try_new(level)
-        .map_err(|e| HostError::Config(format!("logging.level {level:?}: {e}")))?;
+fn log_filter(level: &str) -> Result<EnvFilter, HostError> {
+    EnvFilter::try_new(level)
+        .map_err(|e| HostError::Config(format!("logging.level {level:?}: {e}")))
+}
+
+fn init_logging(filter: EnvFilter, writer: Option<BoxMakeWriter>) {
     // 이미 켜져 있으면(같은 프로세스의 시험) 그대로 둔다.
     let fmt = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -518,5 +527,4 @@ fn init_logging(level: &str, writer: Option<BoxMakeWriter>) -> Result<(), HostEr
             let _ = fmt.with_ansi(std::io::stdout().is_terminal()).try_init();
         }
     }
-    Ok(())
 }

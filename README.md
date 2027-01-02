@@ -25,6 +25,7 @@ Rust 1.100 이상이 필요하다. `Cargo.lock`을 커밋하면 태그가 가리
 1초마다 기록을 남기고, 종료 신호를 받으면 멈추는 앱이다. `serde`(`derive`), `tokio`(`macros`, `rt-multi-thread`, `time`), `tracing`을 함께 쓴다.
 
 ```rust
+use std::error::Error;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -79,19 +80,25 @@ fn build() -> Result<Host, HostError> {
 async fn main() -> ExitCode {
     let host = match build() {
         Ok(host) => host,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::from(error.exit_code());
-        }
+        Err(error) => return fail(&error),
     };
     let lifetime = host.lifetime();
     match host.run().await {
         Ok(()) => ExitCode::from(lifetime.exit_code()),
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::from(error.exit_code())
-        }
+        Err(error) => fail(&error),
     }
+}
+
+/// 오류를 원인 사슬까지 찍고 종료 코드를 고른다.
+fn fail(error: &HostError) -> ExitCode {
+    eprint!("error: {error}");
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        eprint!(": {inner}");
+        cause = inner.source();
+    }
+    eprintln!();
+    ExitCode::from(error.exit_code())
 }
 ```
 
@@ -99,6 +106,7 @@ async fn main() -> ExitCode {
 $ ticker --tick.interval_ms=200 --logging.level=debug
 $ APP__TICK__INTERVAL_MS=200 ticker
 $ ticker --tick.interval_ms=0
+2027-01-02T00:00:00.000000Z ERROR service registration failed error=bad options in section `tick`: interval_ms must be at least 1
 error: bad options in section `tick`: interval_ms must be at least 1
 ```
 
@@ -140,6 +148,8 @@ error: bad options in section `tick`: interval_ms must be at least 1
 | 앱이 정한 코드 | `stop_with(까닭, 코드)`로 멈춤. 1·2와 겹치지 않게 64 이상을 권한다 | `Lifetime::exit_code()` |
 
 - 서비스의 `stop`이 `Err`를 돌려주거나 유예 안에 끝나지 않은 것은 `warn`으로만 남고 종료 코드를 바꾸지 않는다.
+- 등록·시작·띄운 일의 실패는 `HostError`의 글에 원인이 나오지 않는다. 위의 예처럼 `source` 사슬까지 찍는다.
+- 멈추는 동안 종료 신호가 또 오면(두 번째 Ctrl+C 등) Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. Unix에서 바로 끝내려면 SIGKILL을 보낸다.
 - `run`이 돌아온 뒤에도 tokio 런타임은 `spawn_blocking`으로 띄운 일(`tokio::io::stdin()`의 읽기 포함)이 끝나기를 기다린다. 그런 일이 있는 앱은 런타임을 직접 만들고 `Runtime::shutdown_timeout`으로 끝낸다.
 
 이 버전에서 알려진 문제는 [CHANGELOG](CHANGELOG.md)에 있다.

@@ -1,6 +1,8 @@
 //! 호스티드 서비스(.NET `IHostedService`·`BackgroundService`).
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -33,6 +35,7 @@ pub trait HostedService: Send + 'static {
 /// 서비스가 띄운 일이 실패(`Err`·panic)했을 때 호스트가 할 일(.NET
 /// `BackgroundServiceExceptionBehavior`). 서비스마다 정한다.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OnFailure {
     /// 호스트를 멈춘다(기본). `run`은 `Err`를 돌려준다.
     #[default]
@@ -156,21 +159,26 @@ impl StartContext {
     where
         F: Future<Output = Result<(), BoxError>> + Send + 'static,
     {
-        // panic을 `JoinError`로 받으려고 일을 따로 띄운다. 바깥 일이 버려지면(abort) 안쪽도 멈춘다.
-        let inner = AbortOnDrop(tokio::spawn(future));
+        // 일이 끝나면 미래값을 바로 버린다(실패를 알리기 전에 일이 쥔 것을 놓게).
+        let mut work = Box::pin(async move { future.await.err() });
         let failures = self.failures.clone();
         let service = self.service.clone();
         let task = task.to_owned();
         let on_failure = self.on_failure;
         self.tracker.spawn(async move {
-            let mut inner = inner;
-            let error = match (&mut inner.0).await {
-                Ok(Ok(())) => return,
-                Ok(Err(error)) => error,
-                Err(join) if join.is_panic() => {
-                    format!("panicked: {}", panic_message(join.into_panic())).into()
-                }
-                Err(_) => return, // 런타임이 버렸다(멈추는 중)
+            // panic을 여기서 잡는다. 일을 따로 띄워 `JoinError`로 받으면 `tracker`가 abort한 일이
+            // 정리되기를 기다리지 못한다. panic한 미래값은 다시 poll하지 않는다(`AssertUnwindSafe`).
+            let ended =
+                poll_fn(
+                    |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+                        Ok(polled) => polled.map(Ok),
+                        Err(payload) => Poll::Ready(Err(payload)),
+                    },
+                );
+            let error = match ended.await {
+                Ok(None) => return,
+                Ok(Some(error)) => error,
+                Err(payload) => format!("panicked: {}", panic_message(payload)).into(),
             };
             let _ = failures.send(Failure {
                 service,
@@ -179,15 +187,6 @@ impl StartContext {
                 on_failure,
             });
         })
-    }
-}
-
-/// 버려지면 안쪽 일을 멈춘다.
-struct AbortOnDrop(JoinHandle<Result<(), BoxError>>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
