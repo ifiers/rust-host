@@ -1,7 +1,7 @@
 # 0004. 앱 수명은 .NET Generic Host를 옮긴 작은 호스트가 맡는다
 
 - 상태: 채택
-- 날짜: 2026-12-13, 개정 2026-12-14
+- 날짜: 2026-12-13, 개정 2026-12-14, 2027-01-02
 
 ## 맥락
 
@@ -37,7 +37,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - 등록할 때 `services.add_with(서비스, ServiceOptions::default().on_failure(..).stop_timeout(..))`로 서비스마다 실패 정책과 멈춤 마감을 정한다. 멈춤 마감을 넘기면 그 서비스의 `deadline`만 먼저 취소하고 1초(`HURRY`) 더 기다린 뒤 `warn`을 남기고 다음 서비스로 간다. 전체 유예는 그대로 걸린다. 마감이 묶는 것은 `stop` 호출이고, 서비스가 띄운 일은 마지막에 전체 유예 안에서 기다린다.
    - 백그라운드 워커는 `host::background(이름, |stopping| async { .. })` 한 줄로 만든다(.NET `BackgroundService`).
 3. **수명**: `Host::run()`은 다음 순서로 돈다.
-   - 등록 순서대로 `start`를 `await`한다. 하나라도 `Err`면 이미 시작한 것을 역순으로 멈추고 `Err`(`HostError::Start`)를 돌려준다. 서비스가 돌려준 원인 오류는 `source`로 남아 실행 파일이 원인 사슬에서 영구 실패와 일시 실패를 가를 수 있다.
+   - 먼저 종료 신호를 듣기 시작하고, 등록 순서대로 `start`를 `await`한다. 하나라도 `Err`면 이미 시작한 것을 역순으로 멈추고 `Err`(`HostError::Start`)를 돌려준다. 서비스가 돌려준 원인 오류는 `source`로 남아 실행 파일이 원인 사슬에서 영구 실패와 일시 실패를 가를 수 있다.
    - 시작하는 동안에도 종료 신호·멈춤 요청·`StopHost` 실패를 듣는다. 오래 걸리는 `start`(마이그레이션, 원격 준비) 중에 오면 그 `start`를 버리고, 그 서비스를 포함해 시작에 들어간 것을 역순으로 멈춘다. 그래서 `stop`은 `start`가 끝나지 않았어도 견뎌야 한다(시작 중 묶은 소켓, 띄운 일을 놓는다). 마지막 서비스가 `start`에서 `stop_with`를 불렀으면 `application started`를 남기지 않는다.
    - 시작 중 종료 코드를 정하는 약속: `start`에서 `cx.lifetime().stop_with(까닭, 코드)`를 부르고 `Ok`를 돌려준다. 뒤 서비스는 시작하지 않고, `run`은 `Ok`, `lifetime.exit_code()`는 그 코드다. 예: 데이터베이스 스키마가 이 빌드보다 새로우면 78(감시자가 다시 띄우지 않기로 한 코드), 일시 실패는 `Err`로 돌려 1.
    - 모두 시작하면 `application started`를 남긴다.
@@ -52,12 +52,12 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    .default_value(..) → <content_root>/appsettings.json → appsettings.<환경>.json → 환경 변수 APP__섹션__키 → 명령줄 --섹션.키=값
    ```
 
-   - 파일은 없어도 된다. 있는데 읽지 못하면 시작을 거부한다.
-   - 키는 소문자 snake_case이고, 환경 변수·명령줄 키는 소문자로 바꿔 맞춘다. 파일의 섹션 이름이 대소문자만 다르면 무시하지 않고 시작을 거부한다.
+   - 파일은 없어도 된다. 있는데 읽지 못하거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
+   - 키는 소문자 snake_case이고, 환경 변수·명령줄 키는 소문자로 바꿔 맞춘다. 파일의 섹션 이름이 대소문자만 다르면 무시하지 않고 시작을 거부한다. 한 계층에서 `a`와 `a.b`를 함께 적은 것도 거부한다(`config`가 해시 순서로 쌓아 실행마다 달라진다).
    - 환경 이름은 `--environment=`나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다. 비었거나 앞뒤에 공백이 있으면 시작을 거부한다. 환경 변수 이름(`APP_ENVIRONMENT`, `APP__섹션__키`)은 대소문자를 가리지 않고, 대소문자만 다른 이름이 둘 다 있으면(Linux) 대문자 쪽이 이긴다. `APP__섹션__키`의 이름이나 값, `APP_ENVIRONMENT`의 값이 유니코드가 아니면 이름을 어느 철자로 적었든 시작을 거부한다(다른 환경 변수는 보지 않는다). `development`처럼 잘 알려진 이름(`Development`·`Staging`·`Production`)은 대소문자와 상관없이 파일 이름 철자로 맞춘다(대소문자를 가리는 파일 시스템에서 `appsettings.Development.json`을 놓치지 않게).
    - 옵션은 `trait Options: DeserializeOwned { const SECTION; fn validate(&self) -> Result<(), String> }`다. `cx.options::<T>()`가 묶고 검증한다.
    - 비밀값은 설정 파일에 두지 않고 환경 변수로 준다(파일은 저장소에 들어간다).
-5. **로깅**: 섹션 `logging`(`level`, `EnvFilter` 지시문, 기본 `info`)으로 `tracing-subscriber`의 fmt 구독자를 켠다. 레벨이 없는 낱말(`warning`)과 빈 값은 거부한다. `EnvFilter`는 이를 대상 이름으로 보아 `ERROR`까지 꺼진 채 시작하게 하기 때문이다. 터미널일 때만 색을 쓴다. 이미 켜져 있으면(시험) 그대로 둔다.
+5. **로깅**: 섹션 `logging`(`level`, `EnvFilter` 지시문, 기본 `info`)으로 `tracing-subscriber`의 fmt 구독자를 켠다. 레벨이 없는 낱말(`warning`)과 빈 값은 거부한다. `EnvFilter`는 이를 대상 이름으로 보아 `ERROR`까지 꺼진 채 시작하게 하기 때문이다. 터미널일 때만 색을 쓰고 `NO_COLOR`를 따른다. 이미 켜져 있으면(시험) 그대로 둔다.
    - 출력은 기본 표준 출력이다. `.log_writer(writer)`로 바꾸면 그 writer로 색 없이 쓴다. 파일과 돌려 쓰기는 앱이 고른 라이브러리가 맡는다. 서비스로 도는 앱과 컨테이너로 도는 앱이 다르므로 호스트는 돌려 쓰기 정책을 정하지 않는다.
    - 경로·크기 한도·남길 개수를 설정에서 고르려면 `.log_writer_from(|cx| { let o: 앱옵션 = cx.options()?; Ok(writer) })`를 쓴다. 설정 계층을 다 읽은 뒤 등록 단계 전에 한 번 부르고, `Err`면 시작을 거부한다.
    - `tracing_appender::non_blocking`처럼 guard를 주는 writer는 `.log_writer_with_guard(|cx| Ok(non_blocking(file)))`로 넘긴다. 호스트가 guard를 쥐고 있다가 `run`이 마지막 기록("application stopped")을 남긴 뒤에 버린다. 버린 뒤 `main`이 남기는 기록은 그 writer로 가지 않는다. 그것까지 남겨야 하면 `.log_writer_from`으로 writer만 넘기고 guard는 `main`이 쥔다.

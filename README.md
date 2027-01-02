@@ -140,9 +140,10 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - `host.shutdown_timeout_secs`가 정수가 아니다.
 - 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
 - 환경 이름이 비었거나 앞뒤에 공백이 있다.
-- `appsettings*.json`이 있지만 읽을 수 없다.
+- `appsettings*.json`이 있지만 읽을 수 없거나, `.content_root(폴더)`로 준 폴더가 없다.
+- 환경 변수끼리, 또는 명령줄끼리 한 키를 값과 섹션으로 함께 적었다(`--a=1 --a.b=2`).
 
-기록은 표준 출력으로 나간다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.
+기록은 표준 출력으로 나간다. 터미널이면 색을 쓰고, 환경 변수 `NO_COLOR`가 있으면 쓰지 않는다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.
 
 ## 종료 코드
 

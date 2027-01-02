@@ -1,6 +1,6 @@
 //! 호스트 빌더: 설정 계층, 환경 이름, 옵션, 로깅, 등록 단계.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io::{ErrorKind, IsTerminal};
 use std::path::PathBuf;
@@ -109,7 +109,8 @@ impl HostContext {
         Ok(value)
     }
 
-    /// 키 하나의 글자 값(예: `logging.level`). 없으면 `None`.
+    /// 키 하나의 글자 값(예: `logging.level`). 없거나 글자로 바꿀 수 없으면(섹션, 배열, 틀린 키) `None`.
+    /// 틀린 값을 가려야 하면 [`options`](Self::options)로 읽는다.
     pub fn get_string(&self, key: &str) -> Option<String> {
         self.config.get_string(key).ok()
     }
@@ -240,7 +241,7 @@ impl HostBuilder {
         self
     }
 
-    /// `appsettings*.json`을 찾는 폴더. 기본은 현재 폴더.
+    /// `appsettings*.json`을 찾는 폴더. 기본은 현재 폴더. 없는 폴더면 시작을 거부한다.
     #[must_use]
     pub fn content_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.content_root = Some(root.into());
@@ -382,7 +383,13 @@ impl HostBuilder {
         )?;
 
         let root = match self.content_root {
-            Some(root) => root,
+            Some(root) if root.is_dir() => root,
+            Some(root) => {
+                return Err(HostError::Config(format!(
+                    "content root {} is not a folder",
+                    root.display()
+                )));
+            }
             None => std::env::current_dir().map_err(|e| HostError::Config(e.to_string()))?,
         };
         let config = layered_config(
@@ -514,6 +521,23 @@ fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
     Ok(out)
 }
 
+/// 한 계층에 `a`와 `a.b`가 함께 있으면 거부한다. `config`가 키를 해시 순서로 쌓아, 두면 어느 쪽이
+/// 남을지 실행마다 달라진다.
+fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
+    let keys: BTreeSet<String> = keys.collect();
+    for key in &keys {
+        for (dot, _) in key.match_indices('.') {
+            let parent = &key[..dot];
+            if keys.contains(parent) {
+                return Err(HostError::Config(format!(
+                    "`{parent}` is set as a value and as a section (`{key}`)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn layered_config(
     defaults: &[(String, String)],
     root: &std::path::Path,
@@ -523,6 +547,15 @@ fn layered_config(
     cli: &[(String, String)],
 ) -> Result<Config, HostError> {
     let config_error = |e: config::ConfigError| HostError::Config(e.to_string());
+    let env_section = format!("{prefix}__").to_lowercase();
+    reject_overlap(defaults.iter().map(|(key, _)| key.clone()))?;
+    reject_overlap(
+        env_vars
+            .keys()
+            .filter_map(|name| name.strip_prefix(&env_section))
+            .map(|key| key.replace("__", ".")),
+    )?;
+    reject_overlap(cli.iter().map(|(key, _)| key.clone()))?;
     let file = |name: String| {
         let path = root.join(name);
         // `required(false)`는 읽지 못하는 파일(권한, 잠금)도 없는 것으로 친다. 정말 없을 때만 건너뛴다.
@@ -600,7 +633,12 @@ fn init_logging(filter: EnvFilter, writer: Option<BoxMakeWriter>) {
             }
         }
         None => {
-            let _ = fmt.with_ansi(std::io::stdout().is_terminal()).try_init();
+            // 터미널이면 기본값을 둔다(색을 켜되 환경 변수 `NO_COLOR`를 따른다).
+            let _ = if std::io::stdout().is_terminal() {
+                fmt.try_init()
+            } else {
+                fmt.with_ansi(false).try_init()
+            };
         }
     }
 }

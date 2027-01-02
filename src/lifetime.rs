@@ -1,7 +1,8 @@
 //! 수명: 시작 → 기다림 → 멈춤.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -137,6 +138,15 @@ impl Host {
         let (failures_tx, mut failures) = mpsc::unbounded_channel::<Failure>();
 
         let mut shutdown = std::pin::pin!(shutdown);
+        // `shutdown_signal`은 처음 poll될 때 신호 처리기를 단다. 첫 `start`보다 먼저 달아, 곧 끝나거나
+        // 막는 `start`만 있어도 멈춤까지 신호를 놓치지 않는다.
+        let signalled = poll_fn(|cx| Poll::Ready(shutdown.as_mut().poll(cx).is_ready())).await;
+        // 이미 끝난 미래값은 다시 poll하지 않는다.
+        let mut shutdown = std::pin::pin!(async move {
+            if !signalled {
+                shutdown.await;
+            }
+        });
         let stop = self.lifetime.stop.clone();
         let entries = std::mem::take(&mut self.entries);
         let mut started: Vec<Entry> = Vec::with_capacity(entries.len());
@@ -171,10 +181,12 @@ impl Host {
                     tracing::error!(service = %name, error = %crate::chain(error.as_ref()), "service failed to start");
                     // `run`이 `Err`라 실행 파일은 이 코드를 쓰지 않는다. 뒤늦은 요청을 막으려고 둔다.
                     self.lifetime.settle("service failed to start", 1);
+                    tracing::info!("application stopping");
                     root.cancel();
                     stop_all(started, &tracker, self.shutdown_timeout).await;
                     // 돌려줄 오류는 시작 실패다. 멈추다 실패한 일은 기록만 남긴다.
                     failed_while_stopping(&mut failures);
+                    tracing::info!("application stopped");
                     return Err(HostError::Start {
                         service: name,
                         error,
