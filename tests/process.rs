@@ -8,10 +8,11 @@
 mod common;
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
 use common::empty_root;
-use host::{Host, HostError};
+use host::{BoxError, BoxFuture, Host, HostError, HostedService, StartContext, StopContext};
 
 const CHILD: &str = "HOST_TEST_CHILD_ROOT";
 
@@ -82,12 +83,79 @@ fn not_unicode() -> OsString {
     std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800])
 }
 
+/// 멈추면서 파일에 이름을 적는다. 표준 출력이 닫힌 뒤에도 부모가 볼 수 있다.
+struct Notes(&'static str, std::path::PathBuf);
+
+impl HostedService for Notes {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn start<'a>(&'a mut self, _: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop<'a>(&'a mut self, _: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async {
+            tracing::info!("the service logs too");
+            std::fs::write(self.1.join(self.0), "stopped")?;
+            Ok(())
+        })
+    }
+}
+
+/// `app 2>&1 | tee log`에서 `tee`가 먼저 끝난 것과 같다. 기록은 버려지지만 서비스는 모두 멈춘다.
+#[test]
+fn closed_output_pipes_do_not_keep_the_services_from_stopping() {
+    if let Some(root) = child_root() {
+        let host = Host::builder("closed-pipes")
+            .content_root(&root)
+            .configure_services(|_, services| {
+                services.add(Notes("first", root.clone().into()));
+                services.add(Notes("last", root.into()));
+                Ok(())
+            })
+            .build()
+            .unwrap();
+        let (closed, both_closed) = tokio::sync::oneshot::channel::<()>();
+        // 부모는 출력을 읽는 쪽을 모두 닫은 뒤 표준 입력을 닫는다.
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            drop(closed);
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(host.run_until(async { drop(both_closed.await) }))
+            .unwrap();
+        return;
+    }
+
+    let root = empty_root("closed-pipes");
+    let mut app = child("closed_output_pipes_do_not_keep_the_services_from_stopping")
+        .env(CHILD, &root)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the child");
+    let mut lines = BufReader::new(app.stdout.take().expect("piped")).lines();
+    let started = lines.any(|line| line.expect("utf-8").contains("application started"));
+    assert!(started);
+    drop((lines, app.stderr.take()));
+    drop(app.stdin.take());
+
+    // 시험 틀도 닫힌 출력에 쓰다 실패하므로 종료 코드는 보지 않는다.
+    app.wait().expect("wait");
+    for name in ["last", "first"] {
+        assert!(root.join(name).exists(), "{name} did not stop");
+    }
+}
+
 /// SIGTERM에 정상 종료하고, 멈추는 동안 또 온 SIGTERM은 무시한다. Windows의 콘솔 신호는 안전한 코드로
 /// 보낼 수 없어 자동 시험이 없다.
 #[cfg(unix)]
 #[test]
 fn a_termination_signal_stops_the_host_gracefully() {
-    use std::io::{BufRead, BufReader};
     use std::time::Duration;
 
     if let Some(root) = child_root() {

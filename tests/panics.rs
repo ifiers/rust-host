@@ -33,6 +33,33 @@ enum Bug {
     ServiceDropped,
     /// `start`가 `Err`를 돌려준 뒤 서비스가 버려질 때.
     StartErrThenDropped,
+    /// `start`가 글로 바꿀 수 없는 오류를 돌려준다.
+    StartBadError,
+    /// `stop`이 글로 바꿀 수 없는 오류를 돌려준다.
+    StopBadError,
+    /// `start`가 버려질 때 또 panic하는 값으로 panic한다.
+    StartBadPayload,
+    StopBadPayload,
+    /// 띄운 일이 글로 바꿀 수 없는 오류로 끝난다.
+    TaskBadError,
+}
+
+/// 글로 바꿀 때도, 버려질 때도 panic한다.
+#[derive(Debug)]
+struct BadError;
+
+impl std::fmt::Display for BadError {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("display bug");
+    }
+}
+
+impl std::error::Error for BadError {}
+
+impl Drop for BadError {
+    fn drop(&mut self) {
+        panic!("error drop bug");
+    }
 }
 
 /// 버려질 때 panic한다.
@@ -82,6 +109,9 @@ impl HostedService for Service {
                 Ok(())
             });
         }
+        if self.bug == Bug::TaskBadError {
+            cx.spawn("task", async { Err(BadError.into()) });
+        }
         assert!(self.bug != Bug::StartCall, "{} bug", self.name);
         Box::pin(async {
             match self.bug {
@@ -94,6 +124,8 @@ impl HostedService for Service {
                     std::future::pending().await
                 }
                 Bug::StartErrThenDropped => Err("cannot start".into()),
+                Bug::StartBadError => Err(BadError.into()),
+                Bug::StartBadPayload => std::panic::panic_any(PanicOnDrop(self.name)),
                 _ => Ok(()),
             }
         })
@@ -112,6 +144,8 @@ impl HostedService for Service {
                     let _bug = PanicOnDrop(self.name);
                     std::future::pending().await
                 }
+                Bug::StopBadError => Err(BadError.into()),
+                Bug::StopBadPayload => std::panic::panic_any(PanicOnDrop(self.name)),
                 Bug::StopDeadline => {
                     cx.deadline().cancelled().await;
                     panic!("{} bug", self.name);
@@ -144,7 +178,8 @@ fn host(log: &Log, services: &[(&'static str, Bug, Option<u8>)], options: Servic
     Host::builder("panics")
         .content_root(empty_root("panics"))
         .env_vars(Vec::<(String, String)>::new())
-        .logging(false)
+        // 오류의 글은 기록할 때 만들어지므로 구독자를 켠다.
+        .log_writer(std::io::sink)
         .configure_services(move |_, registry| {
             for service in services {
                 registry.add_with(service, options);
@@ -209,7 +244,13 @@ async fn a_panic_in_start_does_not_change_the_exit_code_the_app_chose() {
 
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_stop_gives_the_turn_to_the_next_service() {
-    for bug in [Bug::StopCall, Bug::StopAwait, Bug::ServiceDropped] {
+    for bug in [
+        Bug::StopCall,
+        Bug::StopAwait,
+        Bug::ServiceDropped,
+        Bug::StopBadError,
+        Bug::StopBadPayload,
+    ] {
         for code in [None, Some(76)] {
             let log = Log::default();
             let services = [
@@ -300,4 +341,46 @@ async fn panics_after_the_grace_do_not_keep_the_others_from_stopping() {
         ["stop stuck", "stop await", "stop call", "stop a"]
     );
     assert_eq!(began.elapsed().as_secs(), 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_error_or_panic_value_that_panics_does_not_cut_the_stop() {
+    for (bug, code) in [
+        (Bug::StartBadError, None),
+        (Bug::StartBadError, Some(76)),
+        (Bug::StartBadPayload, None),
+    ] {
+        let log = Log::default();
+        let services = [("a", Bug::None, None), ("boom", bug, code)];
+        let host = host(&log, &services, ServiceOptions::default());
+        let lifetime = host.lifetime();
+
+        let result = host.run_until(std::future::pending()).await;
+
+        match result {
+            Ok(()) => assert_eq!(Some(lifetime.exit_code()), code),
+            Err(error) => {
+                assert!(matches!(&error, HostError::Start { .. }));
+                assert_eq!(code, None);
+                std::mem::forget(error); // 버리면 panic하는 오류다.
+            }
+        }
+        assert_eq!(log.take()[2..], ["stop a"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ignored_task_error_that_panics_does_not_end_the_host() {
+    let log = Log::default();
+    let services = [("a", Bug::None, None), ("boom", Bug::TaskBadError, None)];
+    let options = ServiceOptions::default().on_failure(host::OnFailure::Ignore);
+    let began = Instant::now();
+
+    let result = host(&log, &services, options)
+        .run_until(tokio::time::sleep(Duration::from_secs(5)))
+        .await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(log.take()[2..], ["stop boom", "stop a"]);
+    assert_eq!(began.elapsed().as_secs(), 5);
 }

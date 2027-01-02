@@ -1397,6 +1397,67 @@ fn a_bad_value_in_a_file_is_reported_with_the_file() {
     assert!(error.to_string().contains("appsettings.json"), "{error}");
 }
 
+#[test]
+fn environment_variables_that_mean_the_same_key_refuse_to_start() {
+    let error = builder("env-same-key")
+        .env_vars([("APP__A__B", "1"), ("APP__A.B", "2")])
+        .build()
+        .err()
+        .expect("must refuse");
+    assert_eq!(error.exit_code(), 2);
+    let text = error.to_string();
+    assert!(
+        text.contains("APP__A__B") && text.contains("APP__A.B"),
+        "{text}"
+    );
+}
+
+#[test]
+fn within_a_layer_the_last_spelling_of_a_key_wins_every_time() {
+    // 해시 순서에 맡기면 실행마다 달라지므로 여러 번 본다.
+    let see = |builder: host::HostBuilder| {
+        builder
+            .configure_services(|cx, _| {
+                assert_eq!(cx.get_string("list[0]").as_deref(), Some("last"));
+                Ok(())
+            })
+            .build()
+            .expect("host builds");
+    };
+    for _ in 0..32 {
+        see(builder("spelling-args").args(["--list[0]=first", "--list[00]=last"]));
+        see(builder("spelling-defaults")
+            .default_value("list[0]", "first")
+            .default_value("list[00]", "last"));
+        see(builder("spelling-env")
+            .env_vars([("APP__LIST[00]", "first"), ("APP__LIST[0]", "last")]));
+    }
+}
+
+#[test]
+fn the_environment_prefix_replaces_app_in_every_name() {
+    for prefix in ["TICKER", "ticker"] {
+        builder("prefix")
+            .env_prefix(prefix)
+            .env_vars([
+                ("TICKER_ENVIRONMENT", "Staging"),
+                ("TICKER__SAMPLE__NAME", "ours"),
+                ("APP_ENVIRONMENT", "Development"),
+                ("APP__SAMPLE__NAME", "theirs"),
+            ])
+            .configure_services(|cx, services| {
+                assert_eq!(cx.environment().name(), "Staging");
+                assert_eq!(cx.get_string("sample.name").as_deref(), Some("ours"));
+                assert!(services.is_empty());
+                services.add(background("worker", |_| async { Ok(()) }));
+                assert_eq!(services.len(), 1);
+                Ok(())
+            })
+            .build()
+            .expect("host builds");
+    }
+}
+
 type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
 
 /// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.
