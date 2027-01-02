@@ -1175,6 +1175,46 @@ fn the_host_sections_refuse_keys_they_do_not_know() {
 }
 
 #[test]
+fn a_number_outside_the_range_of_its_field_refuses_to_start() {
+    let json = r#"{ "sample": { "port": 70000 } }"#;
+    let root = empty_root("out-of-range");
+    std::fs::write(root.join("appsettings.json"), json).unwrap();
+    let from_file = read_sample(root, &[], &[]);
+    let root = empty_root("out-of-range-text");
+    let too_big = read_sample(root.clone(), &[], &["--sample.port=70000"]);
+    let negative = read_sample(root, &[], &["--sample.port=-1"]);
+
+    for result in [from_file, too_big, negative] {
+        assert!(
+            matches!(&result, Err(HostError::Options { .. })),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_array_index_too_large_to_fill_refuses_to_start() {
+    // `config`는 그 자리까지 배열을 늘린다. 그대로 두면 `Err` 대신 panic하거나 메모리가 바닥난다.
+    for index in ["10000", "9223372036854775806"] {
+        let key = format!("list[{index}]");
+        let from_args = builder("index-large").args([format!("--{key}=a")]).build();
+        let from_defaults = builder("index-large").default_value(&key, "a").build();
+        let from_env = builder("index-large")
+            .env_vars([(format!("APP__LIST[{index}]"), "a".to_owned())])
+            .build();
+        let from_file = build_with_file("index-large-file", &format!(r#"{{ "{key}": "a" }}"#));
+        for result in [from_args, from_defaults, from_env, from_file] {
+            let error = result.err().expect(index);
+            assert!(matches!(&error, HostError::Config(_)), "{error}");
+        }
+    }
+    builder("index-large")
+        .args(["--list[9999]=a"])
+        .build()
+        .expect("the last place allowed");
+}
+
+#[test]
 fn a_key_that_is_not_a_path_refuses_to_start() {
     let from_args = builder("bad-key").args(["--a.=1"]).build();
     let from_defaults = builder("bad-key").default_value("a.", "1").build();

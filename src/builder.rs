@@ -541,6 +541,10 @@ fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
     Ok(out)
 }
 
+/// 키에 적는 가장 큰 배열 자리. `config`는 적은 자리까지 배열을 늘리므로, 한도가 없으면 큰 수 하나에
+/// panic하거나 메모리가 바닥난다.
+const MAX_INDEX: isize = 9999;
+
 /// 한 계층의 키를 본다. 배열 자리는 `[0]`처럼 숫자만 적는다. `config`가 받는 `[00]`, `[-1]`, `[ 0 ]`까지
 /// 받으면 한 자리의 철자가 여럿이라, 같은 자리를 두 번 적은 것을 알아채지 못한다.
 ///
@@ -559,9 +563,17 @@ fn check_keys(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
             .filter_map(|rest| rest.split(']').next())
         {
             let number = index.trim().parse::<isize>();
-            if number.is_ok_and(|number| number < 0 || number.to_string() != index) {
+            if number
+                .as_ref()
+                .is_ok_and(|&number| number < 0 || number.to_string() != index)
+            {
                 return Err(HostError::Config(format!(
                     "`{key}`: write an array index as a plain number, like `[0]`"
+                )));
+            }
+            if number.is_ok_and(|number| number > MAX_INDEX) {
+                return Err(HostError::Config(format!(
+                    "`{key}`: an array index must be at most {MAX_INDEX}"
                 )));
             }
         }
