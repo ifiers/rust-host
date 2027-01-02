@@ -721,6 +721,57 @@ async fn when_the_grace_is_over_everyone_still_waiting_is_told_to_stop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_background_worker_gets_the_extra_second_after_its_own_deadline() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("worker-hurries")
+        .default_value("host.shutdown_timeout_secs", "30")
+        .configure_services(move |_, services| {
+            services.add(takes_a_second("a", &c));
+            services.add_with(
+                background("b", move |stopping| async move {
+                    stopping.cancelled().await;
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    c.push("b done");
+                    Ok(())
+                }),
+                ServiceOptions::default().stop_timeout(Duration::from_secs(2)),
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(clock.0.lines(), ["2s b done", "2s a told", "3s a done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_grace_is_over_a_stuck_service_does_not_keep_the_others_from_stopping() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("grace-stops-everyone")
+        .default_value("host.shutdown_timeout_secs", "3")
+        .configure_services(move |_, services| {
+            services
+                .add(Probe::new("a", &l))
+                .add(Probe::new("b", &l))
+                .add(background("stuck", |_| std::future::pending()))
+                .add(Deaf);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(log.lines(), ["start a", "start b", "stop b", "stop a"]);
+    assert_eq!(started.elapsed().as_secs(), 4, "grace + 1s to hurry");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_start_stops_the_started_workers_one_after_another() {
     let clock = Clock::new();
     let c = clock.clone();
@@ -1144,6 +1195,23 @@ fn a_settings_file_that_cannot_be_read_refuses_to_start() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_settings_file_that_is_not_utf8_refuses_to_start() {
+    // `config`는 틀린 바이트를 U+FFFD로 바꾼다. 그대로 두면 깨진 값으로 시작한다.
+    let root = empty_root("not-utf8");
+    let mut json = br#"{ "sample": { "name": ""#.to_vec();
+    json.extend([0xC7, 0xD1, 0xB1, 0xDB]); // CP949로 적은 "한글"
+    json.extend(br#"" } }"#);
+    std::fs::write(root.join("appsettings.json"), json).unwrap();
+
+    let result = read_sample(root, &[], &[]);
+
+    assert!(
+        matches!(&result, Err(HostError::Config(why)) if why.contains("appsettings.json") && why.contains("UTF-8")),
+        "{result:?}"
+    );
 }
 
 #[test]
