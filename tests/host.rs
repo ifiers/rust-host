@@ -417,11 +417,14 @@ async fn dropping_the_run_tells_the_workers_to_stop() {
     let l = log.clone();
     let host = builder("dropped-run")
         .configure_services(move |_, services| {
-            services.add(background("loop", move |stopping| async move {
-                stopping.cancelled().await;
-                l.push("worker saw stopping");
-                Ok(())
-            }));
+            for _ in 0..2 {
+                let l = l.clone();
+                services.add(background("loop", move |stopping| async move {
+                    stopping.cancelled().await;
+                    l.push("worker saw stopping");
+                    Ok(())
+                }));
+            }
             Ok(())
         })
         .build()
@@ -433,7 +436,7 @@ async fn dropping_the_run_tells_the_workers_to_stop() {
         .expect_err("nothing stops the host");
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    assert_eq!(log.lines(), ["worker saw stopping"]);
+    assert_eq!(log.lines(), ["worker saw stopping", "worker saw stopping"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -563,6 +566,261 @@ async fn a_service_stop_deadline_tells_that_service_to_hurry() {
 
     assert_eq!(started.elapsed().as_secs(), 2);
     assert_eq!(log.lines(), ["start slow", "stop slow cut by deadline"]);
+}
+
+// ---- 멈추는 순서 ----
+
+/// 시험이 시작한 때부터 지난 초를 붙여 적는다.
+#[derive(Clone)]
+struct Clock(Log, tokio::time::Instant);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Log::default(), tokio::time::Instant::now())
+    }
+    fn push(&self, line: &str) {
+        self.0
+            .push(format!("{}s {line}", self.1.elapsed().as_secs()));
+    }
+}
+
+/// 멈추라는 말을 듣고 1초 뒤에 끝나는 워커.
+fn takes_a_second(name: &'static str, clock: &Clock) -> impl HostedService + use<> {
+    let clock = clock.clone();
+    background(name, move |stopping| async move {
+        stopping.cancelled().await;
+        clock.push(&format!("{name} told"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        clock.push(&format!("{name} done"));
+        Ok(())
+    })
+}
+
+/// 멈출 때 마지막 요청을 2초에 걸쳐 마치며 일을 하나 더 넣는 수신기.
+struct Receiver {
+    clock: Clock,
+    jobs: tokio::sync::mpsc::Sender<&'static str>,
+}
+
+impl HostedService for Receiver {
+    fn name(&self) -> &str {
+        "receiver"
+    }
+    fn start<'a>(&'a mut self, _: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop<'a>(&'a mut self, _: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.jobs.send("last job").await?;
+            self.clock.push("receiver done");
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_delivery_worker_handles_what_the_receiver_takes_in_while_stopping() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("receiver-then-delivery")
+        .configure_services(move |_, services| {
+            let (jobs, mut queue) = tokio::sync::mpsc::channel(8);
+            let delivery = c.clone();
+            services.add(background("delivery", move |stopping| async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(job) = queue.recv() => delivery.push(job),
+                        () = stopping.cancelled() => return Ok(()),
+                    }
+                }
+            }));
+            services.add(Receiver { clock: c, jobs });
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(clock.0.lines(), ["2s receiver done", "2s last job"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_workers_stop_one_after_another_in_reverse() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("workers-in-reverse")
+        .configure_services(move |_, services| {
+            services
+                .add(takes_a_second("a", &c))
+                .add(takes_a_second("b", &c));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    assert_eq!(
+        clock.0.lines(),
+        ["0s b told", "1s b done", "1s a told", "2s a done"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_over_its_own_deadline_gives_the_turn_to_the_next_one() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("turn-after-own-deadline")
+        .default_value("host.shutdown_timeout_secs", "30")
+        .configure_services(move |_, services| {
+            services.add(takes_a_second("a", &c)).add_with(
+                Deaf,
+                ServiceOptions::default().stop_timeout(Duration::from_secs(2)),
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    // 자기 마감 2초 + 서두를 시간 1초 뒤에 차례가 온다.
+    assert_eq!(clock.0.lines(), ["3s a told", "4s a done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_grace_is_over_everyone_still_waiting_is_told_to_stop() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("grace-tells-everyone")
+        .default_value("host.shutdown_timeout_secs", "3")
+        .configure_services(move |_, services| {
+            for name in ["a", "b"] {
+                let clock = c.clone();
+                services.add(background(name, move |stopping| async move {
+                    stopping.cancelled().await;
+                    clock.push(&format!("{name} told"));
+                    Ok(())
+                }));
+            }
+            services.add(Deaf);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async {}).await.unwrap();
+
+    let mut lines = clock.0.lines();
+    lines.sort();
+    assert_eq!(lines, ["3s a told", "3s b told"]);
+    assert_eq!(clock.1.elapsed().as_secs(), 4, "grace + 1s to hurry");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_stops_the_started_workers_one_after_another() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("failed-start-in-reverse")
+        .configure_services(move |_, services| {
+            services
+                .add(takes_a_second("a", &c))
+                .add(takes_a_second("b", &c))
+                .add(Custom::new("broken", &Log::default(), move |cx| {
+                    // 시작하지 못한 서비스는 `stop`이 불리지 않는다. 띄운 일은 바로 멈추라는 말을 듣는다.
+                    let (stopping, clock) = (cx.stopping(), c.clone());
+                    cx.spawn("helper", async move {
+                        stopping.cancelled().await;
+                        clock.push("broken/helper told");
+                        Ok(())
+                    });
+                    Box::pin(async {
+                        tokio::task::yield_now().await;
+                        Err("port in use".into())
+                    })
+                }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(std::future::pending())
+        .await
+        .expect_err("start fails");
+
+    let mut lines = clock.0.lines();
+    lines[..2].sort(); // 같은 순간에 듣는다
+    assert_eq!(
+        lines,
+        [
+            "0s b told",
+            "0s broken/helper told",
+            "1s b done",
+            "1s a told",
+            "2s a done"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signal_during_a_start_stops_the_started_workers_one_after_another() {
+    let clock = Clock::new();
+    let c = clock.clone();
+    let host = builder("signal-in-start-in-reverse")
+        .configure_services(move |_, services| {
+            services
+                .add(takes_a_second("a", &c))
+                .add(takes_a_second("b", &c))
+                .add(Custom::slow("slow", &Log::default()));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(tokio::time::sleep(Duration::from_secs(5)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        clock.0.lines(),
+        ["5s b told", "6s b done", "6s a told", "7s a done"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_failing_while_it_waits_for_its_turn_follows_the_late_failure_rule() {
+    for (code, fails) in [(0, true), (76, false)] {
+        let clock = Clock::new();
+        let c = clock.clone();
+        let host = builder("fails-before-its-turn")
+            .configure_services(move |_, services| {
+                services.add(takes_a_second("a", &c));
+                services.add(background("fails", |_| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Err("db gone".into())
+                }));
+                let mut slow = Probe::new("slow", &Log::default());
+                slow.stop_takes = Some(Duration::from_secs(2));
+                services.add(slow);
+                Ok(())
+            })
+            .build()
+            .unwrap();
+        let lifetime = host.lifetime();
+
+        let (result, ()) = tokio::join!(host.run_until(std::future::pending()), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lifetime.stop_with("app is done", code);
+        });
+
+        assert_eq!(result.is_err(), fails, "code {code}: {result:?}");
+        assert_eq!(lifetime.exit_code(), code);
+        // 실패해도 남은 것은 차례대로 멈춘다.
+        assert_eq!(clock.0.lines(), ["3s a told", "4s a done"]);
+    }
 }
 
 // ---- 설정 ----
