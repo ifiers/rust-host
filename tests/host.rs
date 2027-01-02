@@ -1216,6 +1216,29 @@ fn an_array_index_too_large_to_fill_refuses_to_start() {
 }
 
 #[test]
+fn a_section_that_is_not_an_object_refuses_to_start() {
+    // serde는 배열을 필드 순서대로 받는다. 그대로 두면 `[]`는 기본값, `[60]`은 유예 60초가 된다.
+    for json in [
+        r#"{ "host": [] }"#,
+        r#"{ "host": [60] }"#,
+        r#"{ "logging": [] }"#,
+        r#"{ "host": null }"#,
+        r#"{ "host": "60" }"#,
+    ] {
+        let error = build_with_file("section-shape", json).err().expect(json);
+        assert!(matches!(&error, HostError::Options { .. }), "{error}");
+    }
+    let from_args = builder("section-shape").args(["--host[0]=60"]).build();
+    assert!(matches!(from_args, Err(HostError::Options { .. })));
+    // 섹션 `app.db`의 바깥도 섹션이어야 한다.
+    let nested = builder("section-shape")
+        .args(["--app=x"])
+        .configure_services(|cx, _| cx.options::<Database>().map(drop))
+        .build();
+    assert!(matches!(nested, Err(HostError::Options { .. })));
+}
+
+#[test]
 fn a_key_that_is_not_a_path_refuses_to_start() {
     let from_args = builder("bad-key").args(["--a.=1"]).build();
     let from_defaults = builder("bad-key").default_value("a.", "1").build();

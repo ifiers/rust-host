@@ -85,7 +85,8 @@ impl HostContext {
     }
 
     /// 옵션 묶음을 읽고 검증한다. 틀리면 [`HostError::Options`]. 대소문자만 다른 섹션(파일의
-    /// `"Logging"` 등)이 있어도 틀린 것이다. 두면 그 섹션이 통째로 무시된다.
+    /// `"Logging"` 등)이 있어도 틀린 것이다. 두면 그 섹션이 통째로 무시된다. 섹션 자리에 객체가 아닌
+    /// 것(배열, 값, `null`)이 있어도 그렇다.
     pub fn options<T: Options>(&self) -> Result<T, HostError> {
         let bad = |reason: String| HostError::Options {
             section: T::SECTION,
@@ -104,6 +105,10 @@ impl HostContext {
                 return Err(bad(format!("section is spelled {name:?}")));
             }
             place = sections.get(part);
+        }
+        // serde는 배열을 필드 순서대로 받는다. 두면 `[]`가 조용히 기본값이 된다.
+        if place.is_some_and(|value| !matches!(value.kind, ValueKind::Table(_))) {
+            return Err(bad("the section is not an object of keys".to_owned()));
         }
         let value: T = match self.config.get::<T>(T::SECTION) {
             Ok(value) => value,

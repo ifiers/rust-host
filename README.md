@@ -154,7 +154,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - 섹션 `host`와 `logging`에 위의 표에 없는 키가 있다(`host.name`, `logging.file`). 두 섹션에는 앱의 키를 둘 수 없고, `.logging(false)`여도 같다.
 - `logging.level`이 비었거나(`.logging(false)`면 지시문은 검사하지 않는다) 레벨이 없는 낱말이 있다(`warning`, `my_app`). 한 모듈을 모두 켜려면 `info,my_app=trace`라고 적는다. 기본 레벨(`info`) 없이 `my_app=trace`만 적으면 호스트의 `ERROR`를 포함해 나머지 기록이 모두 꺼진다. `[span]` 지시문은 레벨이 없어도 된다.
 - `host.shutdown_timeout_secs`가 1~300의 정수가 아니다.
-- 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
+- 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`). 또는 섹션 자리에 객체가 아닌 것을 적었다(`"host": []`).
 - 환경 이름이 비었거나 앞뒤에 공백이 있다. 또는 환경 이름을 읽지 않는 곳에 적었다: `APP__ENVIRONMENT`(밑줄은 하나다), 파일의 `"environment"`, `.default_value("environment", ..)`.
 - `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이나 JSON이 아니다. 대소문자만 다른 이름의 파일만 있다(Linux의 `appsettings.production.json`). 또는 `.content_root(폴더)`로 준 폴더가 없다.
 - 파일의 한 객체에 같은 키를 두 번 적었다.
