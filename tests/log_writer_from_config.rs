@@ -6,6 +6,7 @@
 mod common;
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::empty_root;
@@ -76,6 +77,28 @@ fn the_log_writer_can_be_chosen_from_configuration() {
         ),
         "{:?}",
         refused.err()
+    );
+
+    // 기록 지시문이 틀려도 writer를 만들기 전에 거부한다(파일·쓰기 스레드를 헛되이 만들지 않게).
+    let made = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&made);
+    let refused = Host::builder("log-writer-config")
+        .content_root(empty_root("log-writer-config-bad-level"))
+        .env_vars(Vec::<(String, String)>::new())
+        .args(["--logging.level=app=nonsense"])
+        .log_writer_from(move |_| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(std::io::sink)
+        })
+        .build();
+    assert!(
+        matches!(&refused, Err(HostError::Config(why)) if why.contains("logging.level")),
+        "{:?}",
+        refused.err()
+    );
+    assert!(
+        !made.load(Ordering::SeqCst),
+        "the writer was made and thrown away"
     );
 
     Host::builder("log-writer-config")

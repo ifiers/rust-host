@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::empty_root;
 use host::{
-    BoxError, BoxFuture, Host, HostError, HostedService, OnFailure, Options, ServiceOptions,
-    StartContext, StopContext, background,
+    BoxError, BoxFuture, CancellationToken, Host, HostError, HostedService, OnFailure, Options,
+    ServiceOptions, StartContext, StopContext, background,
 };
 use serde::Deserialize;
 
@@ -328,6 +328,55 @@ async fn aborting_a_spawned_handle_stops_the_task_itself() {
     run.await.unwrap().unwrap();
 }
 
+/// 버려지는 데 시간이 걸린다(큰 파일 닫기 등).
+struct SlowDrop(Log);
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(200));
+        self.0.push("cleaned up");
+    }
+}
+
+// 버려지는 일과 기다리는 호스트가 서로 다른 스레드에 있어야 드러난다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_waits_until_an_aborted_task_is_cleaned_up() {
+    let log = Log::default();
+    let l = log.clone();
+    let aborted = CancellationToken::new();
+    let tell = aborted.clone();
+    let host = builder("abort-cleanup")
+        .configure_services(move |_, services| {
+            let held = l.clone();
+            services.add(Custom::new("aborts", &l, move |cx| {
+                let (held, tell) = (SlowDrop(held.clone()), tell.clone());
+                let (running_tx, running_rx) = tokio::sync::oneshot::channel();
+                let handle = cx.spawn("forever", async move {
+                    let _held = held;
+                    let _ = running_tx.send(());
+                    std::future::pending().await
+                });
+                Box::pin(async move {
+                    running_rx.await?;
+                    handle.abort();
+                    tell.cancel();
+                    Ok(())
+                })
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(aborted.cancelled_owned()).await.unwrap();
+
+    assert!(
+        log.lines().contains(&"cleaned up".to_owned()),
+        "returned before the aborted task was gone: {:?}",
+        log.lines()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_ignored_failure_keeps_the_host_running_until_shutdown() {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -379,6 +428,32 @@ async fn background_workers_see_the_stopping_token() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dropping_the_run_tells_the_workers_to_stop() {
+    // `timeout`이나 `select!`로 감싼 `run_until`이 버려져도 워커가 모르고 계속 돌지 않는다.
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("dropped-run")
+        .configure_services(move |_, services| {
+            services.add(background("loop", move |stopping| async move {
+                stopping.cancelled().await;
+                l.push("worker saw stopping");
+                Ok(())
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let run = host.run_until(std::future::pending());
+    tokio::time::timeout(Duration::from_secs(1), run)
+        .await
+        .expect_err("nothing stops the host");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert_eq!(log.lines(), ["worker saw stopping"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_application_stops_like_a_signal() {
     let host = builder("lifetime").build().unwrap();
     let lifetime = host.lifetime();
@@ -407,23 +482,53 @@ async fn the_app_can_stop_with_a_reason_and_an_exit_code() {
 #[tokio::test(start_paused = true)]
 async fn a_stop_request_after_a_signal_does_not_change_the_exit_code() {
     // 신호로 멈추는 중에 일이 끝난 워커가 `stop_with`를 불러도 종료 코드는 0이다.
+    let log = Log::default();
+    let l = log.clone();
     let host = builder("signal-then-request")
-        .configure_services(|_, services| {
-            services.add(background("worker", |stopping| async move {
-                stopping.cancelled().await;
-                Ok(())
+        .configure_services(move |_, services| {
+            let asked = l.clone();
+            services.add(Custom::new("worker", &l, move |cx| {
+                let (stopping, lifetime, asked) = (cx.stopping(), cx.lifetime(), asked.clone());
+                cx.spawn("work", async move {
+                    stopping.cancelled().await;
+                    lifetime.stop_with("worker done", 76);
+                    asked.push("asked to stop");
+                    Ok(())
+                });
+                Box::pin(async { Ok(()) })
             }));
             Ok(())
         })
         .build()
         .unwrap();
     let lifetime = host.lifetime();
-    let late = lifetime.clone();
 
     host.run_until(async {}).await.unwrap();
-    late.stop_with("worker done", 76);
 
+    assert!(log.lines().contains(&"asked to stop".to_owned()));
     assert_eq!(lifetime.exit_code(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_request_after_a_failed_start_does_not_change_the_exit_code() {
+    let log = Log::default();
+    let host = builder("failed-start-then-request")
+        .configure_services(move |_, services| {
+            let mut broken = Probe::new("broken", &log);
+            broken.fail_start = true;
+            services.add(broken);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let lifetime = host.lifetime();
+
+    host.run_until(std::future::pending())
+        .await
+        .expect_err("start fails");
+    lifetime.stop_with("too late", 76);
+
+    assert_eq!(lifetime.exit_code(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -931,6 +1036,21 @@ async fn registration_steps_add_up_in_order() {
     host.run_until(async {}).await.unwrap();
 
     assert_eq!(log.lines(), ["start a", "start b", "stop b", "stop a"]);
+}
+
+#[test]
+fn a_failed_registration_keeps_its_cause_in_the_source_chain() {
+    let error = builder("registration-cause")
+        .configure_services(|_, _| Err(HostError::Services("queue is down".into())))
+        .build()
+        .err()
+        .expect("registration fails");
+
+    let cause = std::error::Error::source(&error).map(ToString::to_string);
+    assert_eq!(cause.as_deref(), Some("queue is down"));
+    // 원인은 source에만 있다: 사슬을 찍는 쪽이 두 번 찍지 않는다.
+    assert_eq!(error.to_string(), "cannot register services");
+    assert_eq!(error.exit_code(), 1);
 }
 
 #[test]
