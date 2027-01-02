@@ -218,6 +218,12 @@ impl Host {
                 wait_ending(shutdown.as_mut(), &stop, &mut failures).await
             }
         };
+        // 앱이 0이 아닌 코드를 정한 뒤에 난 실패는 그 코드를 바꾸지 않는다(멈추는 동안 난 실패와 같다).
+        // 둘이 거의 함께 오면 실패를 먼저 볼 수도 있어 여기서 가린다.
+        let ending = match ending {
+            Ending::Failed(_) if self.lifetime.exit_code() != 0 => Ending::Stop,
+            ending => ending,
+        };
         let failed = match ending {
             Ending::Shutdown => {
                 self.lifetime.settle("shutdown signal", 0);

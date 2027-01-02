@@ -253,7 +253,8 @@ where
         Box::pin(async move {
             let run = self.run.take().ok_or("background service started twice")?;
             let stopping = cx.stopping();
-            self.task = Some(cx.spawn(&self.name, run(stopping)));
+            // 닫힘도 띄운 일 안에서 부른다. 미래값을 만들기 전에 난 panic도 실패 정책대로 다룬다.
+            self.task = Some(cx.spawn(&self.name, async move { run(stopping).await }));
             Ok(())
         })
     }
@@ -266,6 +267,7 @@ where
             // 멈춤 토큰은 호스트가 이미 취소했다. 일이 끝나기를 유예 안에서 기다린다.
             let deadline = cx.deadline();
             tokio::select! {
+                biased; // 마감이 이미 지났어도 일이 끝났으면 끝난 것이다.
                 _ = task => Ok(()),
                 () = deadline.cancelled() => Err("did not stop before the deadline".into()),
             }

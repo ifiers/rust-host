@@ -368,6 +368,13 @@ impl HostBuilder {
             Some(vars) => vars,
             None => process_env(&self.env_prefix)?,
         });
+        // 밑줄이 둘이면 설정 키 `environment`가 될 뿐이다. 두면 환경 이름이 조용히 `Production`이 된다.
+        if env_vars.contains_key(&format!("{}__environment", self.env_prefix.to_lowercase())) {
+            return Err(HostError::Config(format!(
+                "{0}__ENVIRONMENT is not read; the environment name is {0}_ENVIRONMENT",
+                self.env_prefix
+            )));
+        }
         let cli = parse_args(&self.args)?;
         let environment = Environment::named(
             cli.iter()
@@ -521,16 +528,20 @@ fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
     Ok(out)
 }
 
-/// 한 계층에 `a`와 `a.b`가 함께 있으면 거부한다. `config`가 키를 해시 순서로 쌓아, 두면 어느 쪽이
-/// 남을지 실행마다 달라진다.
+/// 한 계층에서 같은 자리를 값(`a`), 섹션(`a.b`), 배열(`a[0]`) 가운데 둘 이상으로 적으면 거부한다.
+/// `config`가 키를 해시 순서로 쌓아, 두면 어느 쪽이 남을지 실행마다 달라진다.
 fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     let keys: BTreeSet<String> = keys.collect();
+    // 자리 → (바로 뒤에 오는 글자, 그렇게 적은 키). 값이면 뒤에 오는 글자가 없다.
+    let mut uses: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
     for key in &keys {
-        for (dot, _) in key.match_indices('.') {
-            let parent = &key[..dot];
-            if keys.contains(parent) {
+        let parents = key.match_indices(['.', '[']);
+        let places = parents.map(|(at, next)| (&key[..at], Some(next)));
+        for (place, next) in places.chain([(key.as_str(), None)]) {
+            let (first_next, first) = *uses.entry(place).or_insert((next, key));
+            if first_next != next {
                 return Err(HostError::Config(format!(
-                    "`{parent}` is set as a value and as a section (`{key}`)"
+                    "`{first}` and `{key}` cannot both be set"
                 )));
             }
         }
@@ -634,6 +645,7 @@ fn init_logging(filter: EnvFilter, writer: Option<BoxMakeWriter>) {
         }
         None => {
             // 터미널이면 기본값을 둔다(색을 켜되 환경 변수 `NO_COLOR`를 따른다).
+            // 진짜 터미널에서만 드러나 자동 시험은 없다.
             let _ = if std::io::stdout().is_terminal() {
                 fmt.try_init()
             } else {
