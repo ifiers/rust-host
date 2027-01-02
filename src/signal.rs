@@ -17,7 +17,7 @@
 pub async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "cannot listen for Ctrl+C");
+            log!(error, %error, "cannot listen for Ctrl+C");
             std::future::pending::<()>().await;
         }
     };
@@ -35,7 +35,7 @@ async fn platform() {
             term.recv().await;
         }
         Err(error) => {
-            tracing::error!(%error, "cannot listen for SIGTERM");
+            log!(error, %error, "cannot listen for SIGTERM");
             std::future::pending::<()>().await;
         }
     }
@@ -53,7 +53,7 @@ async fn platform() {
         match listen() {
             Ok(mut stream) => stream.recv_one().await,
             Err(error) => {
-                tracing::error!(%error, signal = name, "cannot listen for console signal");
+                log!(error, %error, signal = name, "cannot listen for console signal");
                 std::future::pending::<()>().await;
             }
         }

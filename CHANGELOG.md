@@ -7,7 +7,7 @@
 첫 버전. 라이선스는 `MIT OR Apache-2.0`이다.
 
 - 서비스의 멈춤 토큰은 한꺼번에가 아니라 역순으로, 각자의 `stop` 직전에 취소된다. 멈추는 시간이 서비스별로 더해질 수 있으니 오래 걸릴 수 있는 서비스에는 `stop_timeout`을 정한다.
-- 서비스의 `start`가 panic하면 `HostError::Start`로, `stop`이 panic하면 `stop`의 `Err`처럼 다룬다. 어느 쪽이든 나머지 서비스는 순서대로 멈춘다.
+- 서비스의 `start`가 panic하면 `HostError::Start`로, `stop`이 panic하면 `stop`의 `Err`처럼 다룬다. 어느 쪽이든 나머지 서비스는 순서대로 멈춘다. 기록을 남기다 난 panic이나 쓰기 실패도 멈춤을 끊지 않는다.
 - `HostError`와 `OnFailure`는 `#[non_exhaustive]`다. 나열해 `match`할 때 `_` 갈래를 둔다.
 - `HostError::Services`는 원인 오류(`BoxError`)를 담고 `source`로 돌려준다. 글에는 원인이 나오지 않으므로 `source` 사슬까지 찍는다.
 

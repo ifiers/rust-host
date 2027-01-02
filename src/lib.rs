@@ -39,6 +39,14 @@
 //!
 //! 이 크레이트는 전송·도메인·미디에이터를 모른다.
 
+/// 기록 한 줄. 호스트의 기록은 모두 이것으로 남긴다. 구독자와 writer는 앱이 고르므로 panic할 수 있고,
+/// 그 panic이 나가면 남은 서비스의 멈춤이 끊긴다.
+macro_rules! log {
+    ($level:ident, $($event:tt)+) => {
+        $crate::quietly(|| tracing::$level!($($event)+))
+    };
+}
+
 mod builder;
 mod lifetime;
 mod service;
@@ -46,6 +54,7 @@ mod signal;
 
 use std::fmt;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 
 pub use builder::{Environment, HostBuilder, HostContext, Options};
@@ -128,14 +137,27 @@ impl fmt::Display for HostError {
 }
 
 /// 오류와 그 원인 사슬을 한 줄로(`바깥: 안쪽: ..`). 기록에 원인까지 남긴다.
+///
+/// 글로 바꾸는 것은 서비스의 코드다. 거기서 panic하면 그때까지의 글만 남긴다.
 pub(crate) fn chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut line = error.to_string();
-    let mut cause = error.source();
-    while let Some(inner) = cause {
-        line.push_str(&format!(": {inner}"));
-        cause = inner.source();
-    }
+    let mut line = String::new();
+    quietly(|| {
+        line.push_str(&error.to_string());
+        let mut cause = error.source();
+        while let Some(inner) = cause {
+            line.push_str(&format!(": {inner}"));
+            cause = inner.source();
+        }
+    });
     line
+}
+
+/// 실패해도 호스트가 할 일은 그대로인 것을 한다. 거기서 난 panic은 버린다.
+pub(crate) fn quietly(work: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(work)) {
+        // panic 값은 버리다가 또 panic할 수 있다.
+        std::mem::forget(payload);
+    }
 }
 
 impl std::error::Error for HostError {

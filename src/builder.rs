@@ -1,15 +1,12 @@
 //! 호스트 빌더: 설정 계층, 환경 이름, 옵션, 로깅, 등록 단계.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::{ErrorKind, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use config::{
-    Config, ConfigError, Environment as EnvSource, FileFormat, Format, Map, Source, Value,
-    ValueKind,
-};
+use config::{Config, ConfigError, FileFormat, Format, Map, Source, Value, ValueKind};
 use serde::de::{self, DeserializeOwned, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use tracing_subscriber::EnvFilter;
@@ -302,6 +299,8 @@ impl HostBuilder {
     ///
     /// `.logging(false)`면 쓰지 않는다. 프로세스에 구독자가 이미 있으면(시험, 앱이 먼저 켬) 그것을
     /// 두고 이 writer는 버린 뒤 그 구독자로 `warn`을 남긴다.
+    ///
+    /// writer가 쓰지 못한 줄은 알림 없이 버린다.
     #[must_use]
     pub fn log_writer<W>(mut self, writer: W) -> Self
     where
@@ -431,7 +430,10 @@ impl HostBuilder {
             let writer = match self.log_writer {
                 // 구독자가 이미 있으면 writer를 만들지 않는다(파일·쓰기 스레드를 헛되이 만들지 않게).
                 Some(_) if tracing::dispatcher::has_been_set() => {
-                    tracing::warn!("a tracing subscriber was already set; log_writer is not used");
+                    log!(
+                        warn,
+                        "a tracing subscriber was already set; log_writer is not used"
+                    );
                     None
                 }
                 Some(make) => {
@@ -448,10 +450,11 @@ impl HostBuilder {
         for configure in self.configure {
             // guard는 여기서 `Err`로 돌아가며 버려진다. 부른 쪽은 그 writer로 남길 수 없어 여기서 남긴다.
             configure(&cx, &mut services).inspect_err(|error| {
-                tracing::error!(error = %crate::chain(error), "service registration failed");
+                log!(error, error = %crate::chain(error), "service registration failed");
             })?;
         }
-        tracing::info!(
+        log!(
+            info,
             app = %self.name,
             environment = cx.environment.name(),
             services = services.len(),
@@ -559,11 +562,21 @@ fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     Ok(())
 }
 
-/// 이미 읽어 검사한 설정 파일.
+/// 이미 읽어 검사한 설정. 파일 하나이거나 키 하나다. 환경 변수와 명령줄은 키마다 하나씩 쌓아, 같은
+/// 자리를 다르게 적은 키(`a[0]`과 `a[00]`)가 있어도 쌓는 차례가 해시 순서를 따르지 않게 한다.
 #[derive(Clone, Debug)]
-struct ReadFile(Map<String, Value>);
+struct Layer(Map<String, Value>);
 
-impl Source for ReadFile {
+impl Layer {
+    /// 키 하나. 키를 경로로 읽을 수 없으면 `Err`(`config`는 오류 없이 아무도 읽지 않는 맨 위 키로 둔다).
+    fn one(key: &str, value: &str, origin: Option<&String>) -> Result<Self, ConfigError> {
+        Config::builder().set_default(key, value).map(drop)?;
+        let value = Value::new(origin, ValueKind::String(value.to_owned()));
+        Ok(Self(Map::from([(key.to_owned(), value)])))
+    }
+}
+
+impl Source for Layer {
     fn clone_into_box(&self) -> Box<dyn Source + Send + Sync> {
         Box::new(self.clone())
     }
@@ -652,25 +665,21 @@ fn layered_config(
         return Err(environment_ignored("default values"));
     }
     reject_overlap(defaults.iter().map(|(key, _)| key.clone()))?;
-    // `config`는 경로로 읽지 못하는 이름(`a.b.`)을 오류 없이 맨 위 키로 둔다. 그러면 아무도 읽지 않는다.
-    for name in env_vars
-        .keys()
-        .filter(|name| name.starts_with(&env_section))
-    {
-        let key = name[env_section.len()..].replace("__", ".");
-        if Config::builder().set_default(&key, "").is_err() {
+    // 키 → (이름, 값).
+    let mut from_env = BTreeMap::new();
+    for (name, value) in BTreeMap::from_iter(env_vars) {
+        let Some(key) = name.strip_prefix(&env_section) else {
+            continue;
+        };
+        let key = key.replace("__", ".");
+        let name = name.to_uppercase();
+        if let Some((other, _)) = from_env.insert(key, (name.clone(), value)) {
             return Err(HostError::Config(format!(
-                "environment variable {} is not a setting key",
-                name.to_uppercase()
+                "environment variables {other} and {name} are the same setting"
             )));
         }
     }
-    reject_overlap(
-        env_vars
-            .keys()
-            .filter_map(|name| name.strip_prefix(&env_section))
-            .map(|key| key.replace("__", ".")),
-    )?;
+    reject_overlap(from_env.keys().cloned())?;
     // 환경 이름은 설정에 넣지 않으므로 섹션 `environment`와 겹치지 않는다.
     let settings = cli.iter().filter(|(key, _)| key != "environment");
     reject_overlap(settings.map(|(key, _)| key.clone()))?;
@@ -700,7 +709,7 @@ fn layered_config(
                 }
                 // `config`는 파일의 맨 위 키도 경로(`a.b`)로 읽는다.
                 reject_overlap(top.keys().cloned())?;
-                Ok(Some(ReadFile(top)))
+                Ok(Some(Layer(top)))
             }
             // 대상이 없는 링크도 `NotFound`다. 링크가 있으면 파일을 둔 것으로 본다.
             Err(e) if e.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err() => {
@@ -722,33 +731,26 @@ fn layered_config(
             ))),
         }
     };
-    let mut builder = Config::builder();
+    let mut layers = Vec::new();
     for (key, value) in defaults {
-        builder = builder
-            .set_default(key.as_str(), value.as_str())
-            .map_err(config_error)?;
+        layers.push(Layer::one(key, value, None).map_err(config_error)?);
     }
-    builder = builder
-        .add_source(Vec::from_iter(file("appsettings.json".to_owned())?))
-        .add_source(Vec::from_iter(file(format!(
-            "appsettings.{}.json",
-            environment.name()
-        ))?))
-        .add_source(
-            EnvSource::with_prefix(prefix)
-                .prefix_separator("__")
-                .separator("__")
-                .source(Some(env_vars)),
-        );
-    for (key, value) in cli {
-        if key == "environment" {
-            continue;
-        }
-        builder = builder
-            .set_override(key.as_str(), value.as_str())
-            .map_err(config_error)?;
+    layers.extend(file("appsettings.json".to_owned())?);
+    layers.extend(file(format!("appsettings.{}.json", environment.name()))?);
+    let environment_variables = "the environment".to_owned();
+    for (key, (name, value)) in &from_env {
+        let layer = Layer::one(key, value, Some(&environment_variables)).map_err(|_| {
+            HostError::Config(format!("environment variable {name} is not a setting key"))
+        })?;
+        layers.push(layer);
     }
-    builder.build().map_err(config_error)
+    for (key, value) in cli.iter().filter(|(key, _)| key != "environment") {
+        layers.push(Layer::one(key, value, None).map_err(config_error)?);
+    }
+    Config::builder()
+        .add_source(layers)
+        .build()
+        .map_err(config_error)
 }
 
 /// `logging.level`을 `EnvFilter`로. 지시문은 레벨(`info`)이나 `대상=레벨`이어야 한다.
@@ -779,11 +781,16 @@ fn init_logging(filter: EnvFilter, writer: Option<BoxMakeWriter>) {
     // 이미 켜져 있으면(같은 프로세스의 시험) 그대로 둔다.
     let fmt = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        // 켜 두면 쓰지 못할 때 표준 오류에 알리는데, 그것도 닫혀 있으면 기록을 남기던 코드가 panic한다.
+        .log_internal_errors(false)
         .with_target(false);
     match writer {
         Some(writer) => {
             if fmt.with_ansi(false).with_writer(writer).try_init().is_err() {
-                tracing::warn!("a tracing subscriber was already set; log_writer is not used");
+                log!(
+                    warn,
+                    "a tracing subscriber was already set; log_writer is not used"
+                );
             }
         }
         None => {

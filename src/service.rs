@@ -28,9 +28,11 @@ use crate::{BoxError, BoxFuture};
 /// - `start`가 `Err`를 돌려주면 이 서비스의 `stop`은 불리지 않는다. 그때까지 잡은 것은 `Err`를 돌려주기
 ///   전에 스스로 놓거나 `Drop`에 맡긴다. [`StartContext::spawn`]으로 띄운 일의 멈춤 토큰은 취소된다.
 /// - `start`의 panic은 `start`의 `Err`와, `stop`의 panic은 `stop`의 `Err`와 같다. 원인 오류의 글은
-///   `panicked: ..`다. 서비스나 버려진 `start`·`stop`의 `Drop`에서 난 panic은 기록만 한다. 그래서 하나가
+///   `panicked: ..`다. 서비스, 버려진 `start`·`stop`, 돌려준 오류의 `Drop`에서 난 panic은 기록만 한다. 그래서 하나가
 ///   panic해도 나머지 서비스는 순서대로 멈춘다. `panic = "abort"`로 빌드한 앱에서는 잡을 수 없어
 ///   프로세스가 바로 끝난다.
+/// - `start`, `stop`, 띄운 일은 `.await` 없이 스레드를 오래 막지 않는다. 막는 동안에는 호스트가 종료 신호도
+///   유예도 보지 못한다. 막는 일은 `tokio::task::spawn_blocking`으로 띄우고 기다린다.
 pub trait HostedService: Send + 'static {
     /// 기록에 쓰는 이름. 등록할 때 한 번 읽는다.
     fn name(&self) -> &str;
@@ -143,7 +145,7 @@ impl Services {
 pub(crate) struct Failure {
     pub(crate) service: String,
     pub(crate) task: String,
-    pub(crate) error: BoxError,
+    pub(crate) error: Contained<BoxError>,
     pub(crate) on_failure: OnFailure,
 }
 
@@ -246,7 +248,10 @@ impl StartContext {
 ///
 /// 끝나면 미래값을 바로 버린다(돌아오기 전에 그것이 쥔 것을 놓게). 도중에 버려지며 난 panic도 밖으로
 /// 내보내지 않는다.
-pub(crate) async fn contain<F>(service: &str, call: impl FnOnce() -> F) -> Result<(), BoxError>
+pub(crate) async fn contain<F>(
+    service: &str,
+    call: impl FnOnce() -> F,
+) -> Result<(), Contained<BoxError>>
 where
     F: Future<Output = Result<(), BoxError>>,
 {
@@ -259,12 +264,14 @@ where
         },
     )
     .await
+    .map_err(|error| Contained::new(service, error))
 }
 
-/// 서비스의 것. 버려질 때 난 panic을 잡아 기록한다. 두면 다른 서비스의 멈춤이 끊긴다.
+/// 서비스의 것(서비스 자체, 미래값, 오류). 버려질 때 난 panic을 잡아 기록한다. 두면 다른 서비스의
+/// 멈춤이 끊긴다.
 pub(crate) struct Contained<T> {
     service: String,
-    /// 버려질 때만 비운다.
+    /// 버려지거나 꺼낼 때만 비운다.
     value: Option<T>,
 }
 
@@ -275,19 +282,26 @@ impl<T> Contained<T> {
             value: Some(value),
         }
     }
+
+    /// 호스트 밖으로 내보낼 때 꺼낸다.
+    pub(crate) fn into_inner(mut self) -> T {
+        self.value.take().expect(PRESENT)
+    }
 }
+
+const PRESENT: &str = "taken only on drop or into_inner";
 
 impl<T> Deref for Contained<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value.as_ref().expect("taken only on drop")
+        self.value.as_ref().expect(PRESENT)
     }
 }
 
 impl<T> DerefMut for Contained<T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.value.as_mut().expect("taken only on drop")
+        self.value.as_mut().expect(PRESENT)
     }
 }
 
@@ -295,7 +309,8 @@ impl<T> Drop for Contained<T> {
     fn drop(&mut self) {
         let value = self.value.take();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
-            tracing::error!(
+            log!(
+                error,
                 service = %self.service,
                 error = %panicked(payload),
                 "service panicked while being dropped"
@@ -311,7 +326,9 @@ fn panicked(payload: Box<dyn std::any::Any + Send>) -> String {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-text panic value");
-    format!("panicked: {message}")
+    let message = format!("panicked: {message}");
+    crate::quietly(|| drop(payload));
+    message
 }
 
 /// `stop`이 받는 것.

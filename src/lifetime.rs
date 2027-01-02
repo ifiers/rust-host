@@ -11,9 +11,10 @@ use tokio_util::task::TaskTracker;
 
 use crate::builder::{Environment, HostBuilder, LogGuard};
 use crate::service::{
-    Entry, Failure, OnFailure, Running, RunningTask, Services, StartContext, StopContext, contain,
+    Contained, Entry, Failure, OnFailure, Running, RunningTask, Services, StartContext,
+    StopContext, contain,
 };
-use crate::{BoxError, HostError};
+use crate::{BoxError, HostError, quietly};
 
 /// 앱을 멈추게 할 손잡이(.NET `IHostApplicationLifetime.StopApplication`과 `Environment.ExitCode`).
 ///
@@ -138,7 +139,8 @@ impl Host {
     ///    앱이 [`Lifetime::stop_with`]로 0이 아닌 코드를 정했으면 기록만 하고 그 코드를 둔다.
     ///
     /// 돌려준 미래값을 끝나기 전에 버리면(`timeout`, `select!`) 모든 서비스의 멈춤 토큰만 취소한다.
-    /// `stop`은 부르지 않고 띄운 일도 기다리지 않는다.
+    /// `stop`은 부르지 않고 띄운 일도 기다리지 않는다. `shutdown`이 panic해도 이와 같고, 그 panic은
+    /// 부른 쪽으로 나간다.
     ///
     /// # Panics
     ///
@@ -189,7 +191,7 @@ impl Host {
                 ended_early = Some(Ending::Stop);
                 break;
             }
-            tracing::debug!(service = %name, "starting");
+            log!(debug, service = %name, "starting");
             // 곧 끝나는 시작은 끝까지 하고, 걸리는 동안 온 신호는 기다리지 않는다.
             let started_or_ended = tokio::select! {
                 biased;
@@ -199,7 +201,7 @@ impl Host {
             match started_or_ended {
                 Ok(Ok(())) => started.push(Started { entry, stopping }),
                 Ok(Err(error)) => {
-                    tracing::error!(service = %name, error = %crate::chain(error.as_ref()), "service failed to start");
+                    log!(error, service = %name, error = %crate::chain(error.as_ref()), "service failed to start");
                     // `stop`을 부르지 않으므로, 시작하다 띄운 일에는 여기서 멈추라고 알린다.
                     stopping.cancel();
                     // 이 서비스와 시작하지 않을 서비스는 여기서 버려진다. 멈출 때까지 쥐고 있으면, 그들이
@@ -211,7 +213,7 @@ impl Host {
                     break;
                 }
                 Err(ending) => {
-                    tracing::warn!(service = %name, "stopping before this service finished starting");
+                    log!(warn, service = %name, "stopping before this service finished starting");
                     // 시작 중에 잡은 것(연 자원, 띄운 일)을 놓게 이 서비스도 멈춘다.
                     started.push(Started { entry, stopping });
                     ended_early = Some(ending);
@@ -227,7 +229,8 @@ impl Host {
         let ending = match ended_early {
             Some(ending) => ending,
             None => {
-                tracing::info!(
+                log!(
+                    info,
                     app = %self.name,
                     environment = self.environment.name(),
                     services = started.len(),
@@ -250,7 +253,7 @@ impl Host {
         let failed = match ending {
             Ending::Shutdown => {
                 self.lifetime.settle("shutdown signal", 0);
-                tracing::info!("shutdown signal received");
+                log!(info, "shutdown signal received");
                 None
             }
             Ending::Stop => {
@@ -259,23 +262,26 @@ impl Host {
                     .request
                     .get()
                     .map_or(("stop requested", 0), |r| (r.reason.as_str(), r.exit_code));
-                tracing::info!(reason, exit_code, "stop requested");
+                log!(info, reason, exit_code, "stop requested");
                 None
             }
             Ending::Failed(failure) => Some(failure.into()),
-            Ending::NotStarted { service, error } => Some(HostError::Start { service, error }),
+            Ending::NotStarted { service, error } => Some(HostError::Start {
+                service,
+                error: error.into_inner(),
+            }),
         };
 
-        tracing::info!("application stopping");
+        log!(info, "application stopping");
         let stop = stop_all(started, &root, &tracker, &running, self.shutdown_timeout);
         // 멈추는 동안(마지막 비우기 등) 실패한 일도 정책대로 다룬다. 먼저 온 실패가 이긴다.
         // 앱이 `stop_with`로 0이 아닌 코드를 정했으면 그 코드가 남는다(실패는 기록만).
         let failed_late = failures_while(stop, &mut failures).await;
         let failed_late = failed_late.filter(|_| self.lifetime.exit_code() == 0);
-        let failed = failed.or(failed_late.map(HostError::from));
-        tracing::info!("application stopped");
+        let failed = failed.or_else(|| failed_late.map(HostError::from));
+        log!(info, "application stopped");
         // 마지막 기록까지 내보낸 뒤 guard를 버린다(막히지 않는 writer가 남은 줄을 쓴다).
-        drop(self.log_guard.take());
+        quietly(|| drop(self.log_guard.take()));
 
         failed.map_or(Ok(()), Err)
     }
@@ -286,7 +292,7 @@ impl From<Failure> for HostError {
         Self::ServiceFailed {
             service: failure.service,
             task: failure.task,
-            error: failure.error,
+            error: failure.error.into_inner(),
         }
     }
 }
@@ -338,7 +344,8 @@ async fn stop_all(
     }
     root.cancel();
     deadline.cancel();
-    tracing::warn!(
+    log!(
+        warn,
         grace_secs = grace.as_secs(),
         services = ?unstopped.names(),
         tasks = ?running.names(),
@@ -358,7 +365,8 @@ async fn stop_all(
         tracker.wait().await;
     };
     if tokio::time::timeout(HURRY, all_at_once).await.is_err() {
-        tracing::warn!(
+        log!(
+            warn,
             services = ?unstopped.names(),
             tasks = ?running.names(),
             "services still running; stopping anyway"
@@ -388,7 +396,8 @@ async fn stop_one(started: Started, deadline: CancellationToken, _unstopped: Run
             Ok(result) => Some(result),
             Err(_) => {
                 deadline.cancel();
-                tracing::warn!(
+                log!(
+                    warn,
                     service = %name,
                     stop_timeout_ms = limit.as_millis(),
                     "service stop deadline elapsed; asking it to hurry"
@@ -400,9 +409,9 @@ async fn stop_one(started: Started, deadline: CancellationToken, _unstopped: Run
     match stopped {
         Some(Ok(())) => {}
         Some(Err(error)) => {
-            tracing::warn!(service = %name, error = %crate::chain(error.as_ref()), "service did not stop cleanly");
+            log!(warn, service = %name, error = %crate::chain(error.as_ref()), "service did not stop cleanly");
         }
-        None => tracing::warn!(service = %name, "service still stopping; moving on"),
+        None => log!(warn, service = %name, "service still stopping; moving on"),
     }
 }
 
@@ -414,7 +423,7 @@ enum Ending {
     /// 시작하지 못한 서비스가 있다.
     NotStarted {
         service: String,
-        error: BoxError,
+        error: Contained<BoxError>,
     },
 }
 
@@ -436,7 +445,8 @@ async fn first_fatal(failures: &mut mpsc::UnboundedReceiver<Failure>) -> Failure
     while let Some(failure) = failures.recv().await {
         match failure.on_failure {
             OnFailure::StopHost => {
-                tracing::error!(
+                log!(
+                    error,
                     service = %failure.service,
                     task = %failure.task,
                     error = %crate::chain(failure.error.as_ref()),
@@ -445,7 +455,8 @@ async fn first_fatal(failures: &mut mpsc::UnboundedReceiver<Failure>) -> Failure
                 return failure;
             }
             OnFailure::Ignore => {
-                tracing::error!(
+                log!(
+                    error,
                     service = %failure.service,
                     task = %failure.task,
                     error = %crate::chain(failure.error.as_ref()),
@@ -464,7 +475,8 @@ async fn failures_while(
 ) -> Option<Failure> {
     let mut first = None;
     let mut note = |failure: Failure| {
-        tracing::error!(
+        log!(
+            error,
             service = %failure.service,
             task = %failure.task,
             error = %crate::chain(failure.error.as_ref()),
