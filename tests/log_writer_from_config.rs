@@ -3,9 +3,12 @@
 //!
 //! 전역 구독자는 프로세스에 한 번만 켜지므로 이 시험은 따로 된 시험 바이너리에 둔다.
 
+mod common;
+
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use common::empty_root;
 use host::{Host, HostError, Options};
 use serde::Deserialize;
 
@@ -48,12 +51,6 @@ impl Write for Capped {
     }
 }
 
-fn root(name: &str) -> std::path::PathBuf {
-    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::create_dir_all(&root).expect("test dir");
-    root
-}
-
 #[test]
 fn the_log_writer_can_be_chosen_from_configuration() {
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -61,7 +58,7 @@ fn the_log_writer_can_be_chosen_from_configuration() {
 
     // 틀린 설정이면 writer를 만들지 않고 시작을 거부한다(구독자도 켜지지 않는다).
     let refused = Host::builder("log-writer-config")
-        .content_root(root("host-log-writer-config-bad"))
+        .content_root(empty_root("log-writer-config-bad"))
         .env_vars(Vec::<(String, String)>::new())
         .args(["--log_file.tag=x", "--log_file.max_line=0"])
         .log_writer_from(|cx| {
@@ -82,7 +79,7 @@ fn the_log_writer_can_be_chosen_from_configuration() {
     );
 
     Host::builder("log-writer-config")
-        .content_root(root("host-log-writer-config"))
+        .content_root(empty_root("log-writer-config"))
         .env_vars(Vec::<(String, String)>::new())
         .args(["--log_file.tag=[cfg] ", "--log_file.max_line=4096"])
         .log_writer_from(move |cx| {

@@ -2,10 +2,13 @@
 //!
 //! 시간은 tokio 시계 멈춤(`start_paused`)으로 돌려 유예 시험이 실제로 기다리지 않는다.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::empty_root;
 use host::{
     BoxError, BoxFuture, Host, HostError, HostedService, OnFailure, Options, ServiceOptions,
     StartContext, StopContext, background,
@@ -75,14 +78,6 @@ impl HostedService for Probe {
             Ok(())
         })
     }
-}
-
-/// 시험 하나마다 비어 있는 설정 폴더(`target/tmp` 아래).
-fn empty_root(name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("host-{name}"));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("test dir");
-    root
 }
 
 fn builder(name: &str) -> host::HostBuilder {

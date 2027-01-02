@@ -3,23 +3,12 @@
 //!
 //! 전역 구독자는 프로세스에 한 번만 켜지므로 따로 된 시험 바이너리에 둔다.
 
-use std::io::Write;
+mod common;
+
 use std::sync::{Arc, Mutex};
 
+use common::{Captured, empty_root};
 use host::Host;
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// `WorkerGuard` 흉내: 버려질 때 그때까지의 기록을 적어 둔다(진짜는 이때 남은 줄을 내보낸다).
 struct Guard {
@@ -29,7 +18,7 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let text = String::from_utf8(self.log.0.lock().expect("lock").clone()).expect("utf-8");
+        let text = self.log.text();
         *self.seen_at_drop.lock().expect("lock") = Some(text);
     }
 }
@@ -38,11 +27,9 @@ impl Drop for Guard {
 async fn the_host_holds_the_writer_guard_until_after_the_last_log_line() {
     let log = Captured::default();
     let seen_at_drop = Arc::new(Mutex::new(None));
-    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("host-log-writer-guard");
-    std::fs::create_dir_all(&root).expect("test dir");
 
     let host = Host::builder("log-writer-guard")
-        .content_root(root)
+        .content_root(empty_root("log-writer-guard"))
         .env_vars(Vec::<(String, String)>::new())
         .log_writer_with_guard({
             let log = log.clone();
