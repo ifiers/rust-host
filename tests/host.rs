@@ -1419,11 +1419,12 @@ fn an_array_index_has_only_one_spelling() {
         }
     }
     // 키로 읽지 않는 이름은 파일에 있어도 된다.
-    build_with_file(
-        "index-none",
+    for json in [
         r#"{ "$schema": "x", "note [draft]": 1, "list[10]": 2 }"#,
-    )
-    .expect("nothing to refuse");
+        r#"{ "note [-1]": 1, "$a": 1, "$a.b": 2 }"#,
+    ] {
+        build_with_file("index-none", json).expect("nothing to refuse");
+    }
 }
 
 #[test]

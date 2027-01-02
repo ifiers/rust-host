@@ -252,11 +252,8 @@ impl Host {
             Ending::Shutdown if !self.lifetime.settle("shutdown signal", 0) => Ending::Stop,
             ending => ending,
         };
-        let failed = match ending {
-            Ending::Shutdown => {
-                log!(info, "shutdown signal received");
-                None
-            }
+        match &ending {
+            Ending::Shutdown => log!(info, "shutdown signal received"),
             Ending::Stop => {
                 let (reason, exit_code) = self
                     .lifetime
@@ -264,14 +261,10 @@ impl Host {
                     .get()
                     .map_or(("stop requested", 0), |r| (r.reason.as_str(), r.exit_code));
                 log!(info, reason, exit_code, "stop requested");
-                None
             }
-            Ending::Failed(failure) => Some(failure.into()),
-            Ending::NotStarted { service, error } => Some(HostError::Start {
-                service,
-                error: error.into_inner(),
-            }),
-        };
+            // 난 때에 기록했다.
+            Ending::Failed(_) | Ending::NotStarted { .. } => {}
+        }
 
         log!(info, "application stopping");
         let stop = stop_all(started, &root, &tracker, &running, self.shutdown_timeout);
@@ -279,12 +272,20 @@ impl Host {
         // 앱이 `stop_with`로 0이 아닌 코드를 정했으면 그 코드가 남는다(실패는 기록만).
         let failed_late = failures_while(stop, &mut failures).await;
         let failed_late = failed_late.filter(|_| self.lifetime.exit_code() == 0);
-        let failed = failed.or_else(|| failed_late.map(HostError::from));
         log!(info, "application stopped");
         // 마지막 기록까지 내보낸 뒤 guard를 버린다(막히지 않는 writer가 남은 줄을 쓴다).
         quietly(|| drop(self.log_guard.take()));
 
-        failed.map_or(Ok(()), Err)
+        // 서비스의 오류는 돌려줄 때 꺼낸다. 미리 꺼내면, 멈추는 중에 이 미래값이 버려질 때 오류의
+        // `Drop`에서 난 panic이 밖으로 나간다.
+        match ending {
+            Ending::Failed(failure) => Err(failure.into()),
+            Ending::NotStarted { service, error } => Err(HostError::Start {
+                service,
+                error: error.into_inner(),
+            }),
+            Ending::Shutdown | Ending::Stop => failed_late.map_or(Ok(()), |f| Err(f.into())),
+        }
     }
 }
 

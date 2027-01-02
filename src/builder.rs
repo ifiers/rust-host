@@ -544,10 +544,12 @@ fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
 /// 한 계층의 키를 본다. 배열 자리는 `[0]`처럼 숫자만 적는다. `config`가 받는 `[00]`, `[-1]`, `[ 0 ]`까지
 /// 받으면 한 자리의 철자가 여럿이라, 같은 자리를 두 번 적은 것을 알아채지 못한다.
 ///
+/// 파일에는 키로 읽지 않는 이름(`$schema`, `note [draft]`)도 있다. 그런 이름은 보지 않는다.
+///
 /// 한 계층에서 같은 자리를 값(`a`), 섹션(`a.b`), 배열(`a[0]`) 가운데 둘 이상으로 적으면 거부한다.
 /// `config`가 키를 해시 순서로 쌓아, 두면 어느 쪽이 남을지 실행마다 달라진다.
 fn check_keys(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
-    let keys: BTreeSet<String> = keys.collect();
+    let keys: BTreeSet<String> = keys.filter(|key| parse_key(key).is_ok()).collect();
     // 자리 → (바로 뒤에 오는 글자, 그렇게 적은 키). 값이면 뒤에 오는 글자가 없다.
     let mut uses: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
     for key in &keys {
@@ -577,14 +579,19 @@ fn check_keys(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     Ok(())
 }
 
+/// 키를 경로로 읽을 수 있나. `config`는 읽지 못한 키를 오류 없이 아무도 읽지 않는 맨 위 키로 둔다.
+fn parse_key(key: &str) -> Result<(), ConfigError> {
+    Config::builder().set_default(key, "").map(drop)
+}
+
 /// 이미 읽어 검사한 설정. 파일 하나이거나 키 하나다(되풀이한 키는 뒤에 쌓은 것이 이긴다).
 #[derive(Clone, Debug)]
 struct Layer(Map<String, Value>);
 
 impl Layer {
-    /// 키 하나. 키를 경로로 읽을 수 없으면 `Err`(`config`는 오류 없이 아무도 읽지 않는 맨 위 키로 둔다).
+    /// 키 하나. 키를 경로로 읽을 수 없으면 `Err`.
     fn one(key: &str, value: &str, origin: Option<&String>) -> Result<Self, ConfigError> {
-        Config::builder().set_default(key, value).map(drop)?;
+        parse_key(key)?;
         let value = Value::new(origin, ValueKind::String(value.to_owned()));
         Ok(Self(Map::from([(key.to_owned(), value)])))
     }
