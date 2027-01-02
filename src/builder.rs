@@ -372,7 +372,8 @@ impl HostBuilder {
             Some(vars) => vars,
             None => process_env(&self.env_prefix)?,
         });
-        // 밑줄이 둘이면 설정 키 `environment`가 될 뿐이다. 두면 환경 이름이 조용히 `Production`이 된다.
+        // 밑줄이 둘이거나 기본값·파일에 적으면 설정 키 `environment`가 될 뿐이다. 두면 환경 이름이
+        // 조용히 `Production`이 된다.
         if env_vars.contains_key(&format!("{}__environment", self.env_prefix.to_lowercase())) {
             return Err(HostError::Config(format!(
                 "{0}__ENVIRONMENT is not read; the environment name is {0}_ENVIRONMENT",
@@ -553,6 +554,62 @@ fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     Ok(())
 }
 
+/// 한 객체에 같은 키가 두 번 나오지 않는 JSON. 값은 버린다.
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut list: A) -> Result<Self, A::Error> {
+        while list.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut object: A) -> Result<Self, A::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some((key, _)) = object.next_entry::<String, Self>()? {
+            if let Some(twice) = keys.replace(key) {
+                return Err(de::Error::custom(format!("{twice:?} is written twice")));
+            }
+        }
+        Ok(self)
+    }
+}
+
 fn layered_config(
     defaults: &[(String, String)],
     root: &std::path::Path,
@@ -563,6 +620,18 @@ fn layered_config(
 ) -> Result<Config, HostError> {
     let config_error = |e: config::ConfigError| HostError::Config(e.to_string());
     let env_section = format!("{prefix}__").to_lowercase();
+    let environment_ignored = |place: &str| {
+        HostError::Config(format!(
+            "`environment` is not read from {place}; set the environment name with {}_ENVIRONMENT or --environment",
+            prefix.to_uppercase()
+        ))
+    };
+    if defaults
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("environment"))
+    {
+        return Err(environment_ignored("default values"));
+    }
     reject_overlap(defaults.iter().map(|(key, _)| key.clone()))?;
     reject_overlap(
         env_vars
@@ -577,15 +646,23 @@ fn layered_config(
         match std::fs::read(&path) {
             Ok(bytes) => {
                 // `config`는 틀린 바이트를 U+FFFD로 바꾸어 깨진 값을 읽는다.
-                if let Err(e) = std::str::from_utf8(&bytes) {
-                    return Err(HostError::Config(format!(
-                        "{} is not UTF-8: {e}",
-                        path.display()
-                    )));
-                }
+                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                    HostError::Config(format!("{} is not UTF-8: {e}", path.display()))
+                })?;
+                // `config`는 되풀이한 키 가운데 마지막 것만 남긴다. BOM은 `config`처럼 건너뛴다.
+                serde_json::from_str::<UniqueKeys>(text.trim_start_matches('\u{feff}'))
+                    .map_err(|e| HostError::Config(format!("{}: {e}", path.display())))?;
+                let place = path.display().to_string();
                 let file = File::from(path).format(FileFormat::Json);
+                let top = file.collect().map_err(config_error)?;
+                if top.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("environment")
+                        && !matches!(value.kind, ValueKind::Table(_))
+                }) {
+                    return Err(environment_ignored(&place));
+                }
                 // `config`는 파일의 맨 위 키도 경로(`a.b`)로 읽는다.
-                reject_overlap(file.collect().map_err(config_error)?.into_keys())?;
+                reject_overlap(top.into_keys())?;
                 Ok(Some(file))
             }
             // 대상이 없는 링크도 `NotFound`다. 링크가 있으면 파일을 둔 것으로 본다.
@@ -644,7 +721,7 @@ fn log_filter(level: &str) -> Result<EnvFilter, HostError> {
         if ends_in.is_empty() || ends_in.parse::<LevelFilter>().is_err() {
             return Err(HostError::Config(format!(
                 "logging.level {level:?}: {directive:?} has no level (off, error, warn, info, debug, trace, 0-5); \
-                 to turn on one module write it like \"my_app=trace\""
+                 to turn on one module write it like \"info,my_app=trace\""
             )));
         }
     }

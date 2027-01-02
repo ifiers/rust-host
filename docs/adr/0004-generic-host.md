@@ -34,7 +34,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - `StartContext`는 서비스마다 자식 `CancellationToken`(`stopping`, 멈출 때 그 서비스의 `stop` 직전에 취소)을 준다.
    - `StartContext::spawn(이름, 미래값)`은 오래 도는 일을 호스트의 `TaskTracker`에 올린다. 그 일이 `Err`를 내거나 panic하면 실패로 알린다. `stop`이 기다리지 않은 일은 앞 서비스가 멈추는 동안에도 돌 수 있으므로, 순서가 필요하면 `stop`에서 기다린다. 돌려준 손잡이로 abort한 일도 정리가 끝날 때까지 기다린다.
    - `StopContext`는 종료 유예가 다 되면 취소되는 `deadline` 토큰을 준다.
-   - 등록할 때 `services.add_with(서비스, ServiceOptions::default().on_failure(..).stop_timeout(..))`로 서비스마다 실패 정책과 멈춤 마감을 정한다. 멈춤 마감을 넘기면 그 서비스의 `deadline`만 먼저 취소하고 1초(`HURRY`) 더 기다린 뒤 `warn`을 남기고 다음 서비스로 간다. 전체 유예는 그대로 걸린다. 마감이 묶는 것은 `stop` 호출이고, 서비스가 띄운 일은 마지막에 전체 유예 안에서 기다린다.
+   - 등록할 때 `services.add_with(서비스, ServiceOptions::default().on_failure(..).stop_timeout(..))`로 서비스마다 실패 정책과 멈춤 마감을 정한다. 멈춤 마감을 넘기면 그 서비스의 `deadline`만 먼저 취소하고 1초(`HURRY`) 더 기다린 뒤 `warn`을 남기고, 끝나지 않은 `stop`을 버리고 다음 서비스로 간다. 전체 유예는 그대로 걸린다. 마감이 묶는 것은 `stop` 호출이고, 서비스가 띄운 일은 마지막에 전체 유예 안에서 기다린다.
    - 백그라운드 워커는 `host::background(이름, |stopping| async { .. })` 한 줄로 만든다(.NET `BackgroundService`).
 3. **수명**: `Host::run()`은 다음 순서로 돈다.
    - 먼저 종료 신호를 듣기 시작하고, 등록 순서대로 `start`를 `await`한다. 하나라도 `Err`면 이미 시작한 것을 역순으로 멈추고 `Err`(`HostError::Start`)를 돌려준다. 서비스가 돌려준 원인 오류는 `source`로 남아 실행 파일이 원인 사슬에서 영구 실패와 일시 실패를 가를 수 있다.
@@ -52,9 +52,9 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    .default_value(..) → <content_root>/appsettings.json → appsettings.<환경>.json → 환경 변수 APP__섹션__키 → 명령줄 --섹션.키=값
    ```
 
-   - 파일은 없어도 된다. 있는데 읽지 못하거나(대상이 없는 링크 포함) UTF-8이 아니거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
+   - 파일은 없어도 된다. 있는데 읽지 못하거나(대상이 없는 링크 포함) UTF-8이 아니거나, 한 객체에 같은 키가 두 번 있거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
    - 키는 소문자 snake_case이고, 환경 변수·명령줄 키는 소문자로 바꿔 맞춘다. 파일의 섹션 이름이 대소문자만 다르면 무시하지 않고 시작을 거부한다. 한 계층에서 `a`와 `a.b`, `a[0]` 가운데 둘 이상을 함께 적은 것도 거부한다(`config`가 해시 순서로 쌓아 실행마다 달라진다).
-   - 환경 이름은 `--environment=`나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다. 비었거나 앞뒤에 공백이 있으면, 또는 `APP__ENVIRONMENT`라고 적으면 시작을 거부한다. 환경 변수 이름(`APP_ENVIRONMENT`, `APP__섹션__키`)은 대소문자를 가리지 않고, 대소문자만 다른 이름이 둘 다 있으면(Linux) 대문자 쪽이 이긴다. `APP__섹션__키`의 이름이나 값, `APP_ENVIRONMENT`의 값이 유니코드가 아니면 이름을 어느 철자로 적었든 시작을 거부한다(다른 환경 변수는 보지 않는다). `development`처럼 잘 알려진 이름(`Development`·`Staging`·`Production`)은 대소문자와 상관없이 파일 이름 철자로 맞춘다(대소문자를 가리는 파일 시스템에서 `appsettings.Development.json`을 놓치지 않게).
+   - 환경 이름은 `--environment=`나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다. 비었거나 앞뒤에 공백이 있으면, 또는 읽지 않는 곳(`APP__ENVIRONMENT`, 파일이나 기본값의 키 `environment`)에 적으면 시작을 거부한다. 환경 변수 이름(`APP_ENVIRONMENT`, `APP__섹션__키`)은 대소문자를 가리지 않고, 대소문자만 다른 이름이 둘 다 있으면(Linux) 대문자 쪽이 이긴다. `APP__섹션__키`의 이름이나 값, `APP_ENVIRONMENT`의 값이 유니코드가 아니면 이름을 어느 철자로 적었든 시작을 거부한다(다른 환경 변수는 보지 않는다). `development`처럼 잘 알려진 이름(`Development`·`Staging`·`Production`)은 대소문자와 상관없이 파일 이름 철자로 맞춘다(대소문자를 가리는 파일 시스템에서 `appsettings.Development.json`을 놓치지 않게).
    - 옵션은 `trait Options: DeserializeOwned { const SECTION; fn validate(&self) -> Result<(), String> }`다. `cx.options::<T>()`가 묶고 검증한다.
    - 비밀값은 설정 파일에 두지 않고 환경 변수로 준다(파일은 저장소에 들어간다).
 5. **로깅**: 섹션 `logging`(`level`, `EnvFilter` 지시문, 기본 `info`)으로 `tracing-subscriber`의 fmt 구독자를 켠다. 레벨이 없는 낱말(`warning`)과 빈 값은 거부한다. `EnvFilter`는 이를 대상 이름으로 보아 `ERROR`까지 꺼진 채 시작하게 하기 때문이다. 터미널일 때만 색을 쓰고 `NO_COLOR`를 따른다. 이미 켜져 있으면(시험) 그대로 둔다.

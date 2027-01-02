@@ -58,7 +58,8 @@ pub struct ServiceOptions {
     /// 이 서비스의 멈춤 마감. 넘으면 이 서비스의 `deadline`을 취소하고 조금(1초) 더 기다린 뒤
     /// 기록하고 다음 서비스로 간다. 없으면 전체 유예(`host.shutdown_timeout_secs`)만 걸린다.
     ///
-    /// 묶는 것은 `stop` 호출뿐이다. 서비스가 [`StartContext::spawn`]으로 띄운 일은 호스트가 마지막에
+    /// 그 1초도 넘긴 `stop`은 기다리던 `.await`에서 버려지고 서비스도 버려진다. `stop` 안에서 하던 일은
+    /// 거기서 끊긴다. 묶는 것은 `stop` 호출뿐이다. 서비스가 [`StartContext::spawn`]으로 띄운 일은 호스트가 마지막에
     /// 전체 유예 안에서 기다린다. 띄운 일도 빨리 끝나야 하면 `stop`이 그 일을 끝내고 기다린다.
     pub stop_timeout: Option<Duration>,
 }
