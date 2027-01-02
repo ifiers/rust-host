@@ -1,6 +1,7 @@
 //! 호스티드 서비스(.NET `IHostedService`·`BackgroundService`).
 
 use std::future::{Future, poll_fn};
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
@@ -26,8 +27,12 @@ use crate::{BoxError, BoxFuture};
 ///   아무것도 안 잡았어도) 견디게 짠다.
 /// - `start`가 `Err`를 돌려주면 이 서비스의 `stop`은 불리지 않는다. 그때까지 잡은 것은 `Err`를 돌려주기
 ///   전에 스스로 놓거나 `Drop`에 맡긴다. [`StartContext::spawn`]으로 띄운 일의 멈춤 토큰은 취소된다.
+/// - `start`의 panic은 `start`의 `Err`와, `stop`의 panic은 `stop`의 `Err`와 같다. 원인 오류의 글은
+///   `panicked: ..`다. 서비스나 버려진 `start`·`stop`의 `Drop`에서 난 panic은 기록만 한다. 그래서 하나가
+///   panic해도 나머지 서비스는 순서대로 멈춘다. `panic = "abort"`로 빌드한 앱에서는 잡을 수 없어
+///   프로세스가 바로 끝난다.
 pub trait HostedService: Send + 'static {
-    /// 기록에 쓰는 이름.
+    /// 기록에 쓰는 이름. 등록할 때 한 번 읽는다.
     fn name(&self) -> &str;
 
     /// 시작한다.
@@ -59,7 +64,9 @@ pub struct ServiceOptions {
     /// 기록하고 다음 서비스로 간다. 없으면 전체 유예(`host.shutdown_timeout_secs`)만 걸린다.
     ///
     /// 그 1초도 넘긴 `stop`은 기다리던 `.await`에서 버려지고 서비스도 버려진다. `stop` 안에서 하던 일은
-    /// 거기서 끊긴다. 묶는 것은 `stop` 호출뿐이다. 서비스가 [`StartContext::spawn`]으로 띄운 일은 호스트가 마지막에
+    /// 거기서 끊긴다.
+    ///
+    /// 묶는 것은 `stop` 호출뿐이다. 서비스가 [`StartContext::spawn`]으로 띄운 일은 호스트가 마지막에
     /// 전체 유예 안에서 기다린다. 띄운 일도 빨리 끝나야 하면 `stop`이 그 일을 끝내고 기다린다.
     pub stop_timeout: Option<Duration>,
 }
@@ -87,7 +94,8 @@ impl From<OnFailure> for ServiceOptions {
 }
 
 pub(crate) struct Entry {
-    pub(crate) service: Box<dyn HostedService>,
+    pub(crate) name: String,
+    pub(crate) service: Contained<Box<dyn HostedService>>,
     pub(crate) on_failure: OnFailure,
     pub(crate) stop_timeout: Option<Duration>,
 }
@@ -111,8 +119,10 @@ impl Services {
         options: impl Into<ServiceOptions>,
     ) -> &mut Self {
         let options = options.into();
+        let name = service.name().to_owned();
         self.entries.push(Entry {
-            service: Box::new(service),
+            service: Contained::new(&name, Box::new(service)),
+            name,
             on_failure: options.on_failure,
             stop_timeout: options.stop_timeout,
         });
@@ -137,7 +147,8 @@ pub(crate) struct Failure {
     pub(crate) on_failure: OnFailure,
 }
 
-/// 아직 안 끝난 것의 이름: 띄운 일(`서비스/일`)이나 멈추지 못한 서비스. 유예가 지났을 때 무엇이 남았는지 기록하려고 둔다.
+/// 아직 안 끝난 것의 이름: 띄운 일(`서비스/일`)이나 멈추지 못한 서비스. 유예가 지났을 때 무엇이
+/// 남았는지 기록하려고 둔다.
 #[derive(Clone, Default)]
 pub(crate) struct Running(Arc<Mutex<Vec<String>>>);
 
@@ -209,8 +220,6 @@ impl StartContext {
     where
         F: Future<Output = Result<(), BoxError>> + Send + 'static,
     {
-        // 일이 끝나면 미래값을 바로 버린다(실패를 알리기 전에 일이 쥔 것을 놓게).
-        let mut work = Box::pin(async move { future.await.err() });
         let running = self.running.enter(format!("{}/{task}", self.service));
         let failures = self.failures.clone();
         let service = self.service.clone();
@@ -219,18 +228,9 @@ impl StartContext {
         self.tracker.spawn(async move {
             let _running = running;
             // panic을 여기서 잡는다. 일을 따로 띄워 `JoinError`로 받으면 `tracker`가 abort한 일이
-            // 정리되기를 기다리지 못한다. panic한 미래값은 다시 poll하지 않는다(`AssertUnwindSafe`).
-            let ended =
-                poll_fn(
-                    |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
-                        Ok(polled) => polled.map(Ok),
-                        Err(payload) => Poll::Ready(Err(payload)),
-                    },
-                );
-            let error = match ended.await {
-                Ok(None) => return,
-                Ok(Some(error)) => error,
-                Err(payload) => format!("panicked: {}", panic_message(payload)).into(),
+            // 정리되기를 기다리지 못한다.
+            let Err(error) = contain(&service, || future).await else {
+                return;
             };
             let _ = failures.send(Failure {
                 service,
@@ -242,13 +242,76 @@ impl StartContext {
     }
 }
 
-/// panic 값에서 글을 꺼낸다(`panic!`은 `&str`이나 `String`을 싣는다).
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
+/// 서비스의 코드를 부르고 기다린다. 부를 때든 기다릴 때든 panic하면 `Err`다.
+///
+/// 끝나면 미래값을 바로 버린다(돌아오기 전에 그것이 쥔 것을 놓게). 도중에 버려지며 난 panic도 밖으로
+/// 내보내지 않는다.
+pub(crate) async fn contain<F>(service: &str, call: impl FnOnce() -> F) -> Result<(), BoxError>
+where
+    F: Future<Output = Result<(), BoxError>>,
+{
+    let mut work = Contained::new(service, Box::pin(async move { call().await }));
+    // panic한 미래값은 다시 poll하지 않는다(`AssertUnwindSafe`).
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(polled) => polled,
+            Err(payload) => Poll::Ready(Err(panicked(payload).into())),
+        },
+    )
+    .await
+}
+
+/// 서비스의 것. 버려질 때 난 panic을 잡아 기록한다. 두면 다른 서비스의 멈춤이 끊긴다.
+pub(crate) struct Contained<T> {
+    service: String,
+    /// 버려질 때만 비운다.
+    value: Option<T>,
+}
+
+impl<T> Contained<T> {
+    fn new(service: &str, value: T) -> Self {
+        Self {
+            service: service.to_owned(),
+            value: Some(value),
+        }
+    }
+}
+
+impl<T> Deref for Contained<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("taken only on drop")
+    }
+}
+
+impl<T> DerefMut for Contained<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("taken only on drop")
+    }
+}
+
+impl<T> Drop for Contained<T> {
+    fn drop(&mut self) {
+        let value = self.value.take();
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
+            tracing::error!(
+                service = %self.service,
+                error = %panicked(payload),
+                "service panicked while being dropped"
+            );
+        }
+    }
+}
+
+/// panic 값을 실패의 글로(`panic!`은 `&str`이나 `String`을 싣는다).
+fn panicked(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = payload
         .downcast_ref::<&str>()
-        .map(|message| (*message).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "non-text panic value".to_owned())
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-text panic value");
+    format!("panicked: {message}")
 }
 
 /// `stop`이 받는 것.

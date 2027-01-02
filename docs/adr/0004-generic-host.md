@@ -37,13 +37,14 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - 등록할 때 `services.add_with(서비스, ServiceOptions::default().on_failure(..).stop_timeout(..))`로 서비스마다 실패 정책과 멈춤 마감을 정한다. 멈춤 마감을 넘기면 그 서비스의 `deadline`만 먼저 취소하고 1초(`HURRY`) 더 기다린 뒤 `warn`을 남기고, 끝나지 않은 `stop`을 버리고 다음 서비스로 간다. 전체 유예는 그대로 걸린다. 마감이 묶는 것은 `stop` 호출이고, 서비스가 띄운 일은 마지막에 전체 유예 안에서 기다린다.
    - 백그라운드 워커는 `host::background(이름, |stopping| async { .. })` 한 줄로 만든다(.NET `BackgroundService`).
 3. **수명**: `Host::run()`은 다음 순서로 돈다.
-   - 먼저 종료 신호를 듣기 시작하고, 등록 순서대로 `start`를 `await`한다. 하나라도 `Err`면 이미 시작한 것을 역순으로 멈추고 `Err`(`HostError::Start`)를 돌려준다. 서비스가 돌려준 원인 오류는 `source`로 남아 실행 파일이 원인 사슬에서 영구 실패와 일시 실패를 가를 수 있다.
+   - 먼저 종료 신호를 듣기 시작하고, 등록 순서대로 `start`를 `await`한다. 하나라도 `Err`를 돌려주거나 panic하면 이미 시작한 것을 역순으로 멈추고 `Err`(`HostError::Start`)를 돌려준다. 서비스가 돌려준 원인 오류는 `source`로 남아 실행 파일이 원인 사슬에서 영구 실패와 일시 실패를 가를 수 있다.
    - 시작하는 동안에도 종료 신호·멈춤 요청·`StopHost` 실패를 듣는다. 오래 걸리는 `start`(마이그레이션, 원격 준비) 중에 오면 그 `start`를 버리고, 그 서비스를 포함해 시작에 들어간 것을 역순으로 멈춘다. 그래서 `stop`은 `start`가 끝나지 않았어도 견뎌야 한다(시작 중 묶은 소켓, 띄운 일을 놓는다). 마지막 서비스가 `start`에서 `stop_with`를 불렀으면 `application started`를 남기지 않는다.
    - 시작 중 종료 코드를 정하는 약속: `start`에서 `cx.lifetime().stop_with(까닭, 코드)`를 부르고 `Ok`를 돌려준다. 뒤 서비스는 시작하지 않고, `run`은 `Ok`, `lifetime.exit_code()`는 그 코드다. 예: 데이터베이스 스키마가 이 빌드보다 새로우면 78(감시자가 다시 띄우지 않기로 한 코드), 일시 실패는 `Err`로 돌려 1. 누구든 0이 아닌 코드를 먼저 정했으면 그 뒤의 시작 실패는 기록만 하고 그 코드로 끝난다.
    - 모두 시작하면 `application started`를 남긴다.
    - 종료 신호, `StopHost` 정책 서비스의 실패, `lifetime.stop_application()`·`lifetime.stop_with(까닭, 종료 코드)` 가운데 하나를 기다린다. 앱이 정한 종료 코드는 `run`이 `Ok`로 돌아온 뒤 `lifetime.exit_code()`로 읽어 실행 파일이 그대로 끝낸다(.NET `Environment.ExitCode`). 멈춤은 처음 정한 까닭이 이긴다: 종료 신호나 시작 실패, 서비스 실패로 멈추기 시작한 뒤의 `stop_with`는 코드를 바꾸지 않는다. 실행 파일이 1·2를 쓰므로 앱의 코드는 64 이상으로 고른다.
    - 멈춤을 시작한다. 역순으로 한 서비스씩 그 서비스의 `stopping` 토큰을 취소하고 `stop`을 `await`한 뒤, `TaskTracker`를 닫고 기다린다. 그래서 먼저 등록한 워커는 뒤 서비스가 다 멈출 때까지 일한다. 멈추는 시간이 서비스별로 더해지므로, 오래 걸릴 수 있는 서비스에는 `stop_timeout`을 정해 혼자 유예를 다 쓰지 않게 한다. 시작하지 못한 서비스는 `stop`을 부르지 않고 `stopping`만 바로 취소한다. 이 전체에 유예(`host.shutdown_timeout_secs`, 기본 10초) 상한이 있다. 넘으면 순서를 지키지 않고, 모든 `stopping`과 `deadline`을 취소하고 차례가 오지 않은 서비스의 `stop`도 한꺼번에 불러 서두르라고 알리고 1초(`HURRY`) 더 기다린 뒤, 그래도 남은 서비스와 일(`서비스/일`)의 이름을 `warn`으로 남기고 돌아온다. 유예가 다 되자마자 멈춤 미래값을 버리면 서비스가 `deadline`을 볼 틈이 없어 이 1초를 둔다(시험 `shutdown_gives_up_after_the_grace_and_tells_the_service`).
    - 종료 신호: Ctrl+C. Unix는 SIGTERM도. Windows는 콘솔 닫기·로그오프·시스템 종료와 Ctrl+Break도. Windows가 콘솔 닫기 뒤 프로세스를 끝내기 전 주는 시간은 몇 초뿐이라, 유예가 그보다 길어도 그 안에서 잘린다. 종료 신호로 멈추는 동안 또 온 신호는 듣지 않는다: Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. 그 밖의 까닭으로 멈추는 동안 온 신호는 어디서나 무시한다.
+   - 서비스의 panic은 호스트가 잡는다. `start`의 panic은 `start`의 `Err`와, `stop`의 panic은 `stop`의 `Err`와 같게 다루고(원인 글은 띄운 일처럼 `panicked: ..`), 서비스나 버려진 미래값의 `Drop`에서 난 panic은 기록만 한다. 하나의 panic 때문에 다른 서비스의 `stop`이 빠지면 정상 종료가 깨지기 때문이다. `panic = "abort"`로 빌드한 앱에서는 잡을 수 없다.
    - 시험용 `run_until(미래값)`은 신호 대신 받은 미래값으로 멈춘다. 끝나기 전에 버려지면 `stop`을 부르지 못하므로 `stopping` 토큰만 취소한다.
    - 실패 정책은 서비스마다 `OnFailure::StopHost`(기본, .NET 6 이후 기본과 같음) 또는 `Ignore`다. 실패로 멈추면 `run`은 `Err`, 실행 파일은 종료 코드 1이다. 멈추는 동안 `StopHost` 서비스가 띄운 일이 실패해도(마지막 비우기 등) 같다. 단 앱이 `stop_with`로 0이 아닌 코드를 정한 뒤면 실패는 기록만 하고 그 코드로 끝난다. 띄운 일이 `Ok`로 끝나는 것은 실패가 아니라서 호스트는 계속 돈다(.NET과 같음). 일이 끝나면 앱을 멈춰야 하는 서비스는 `cx.lifetime().stop_with(..)`를 부른다.
 4. **설정**: `config` 크레이트로 계층을 쌓는다. 뒤에 쌓은 것이 앞을 이긴다.
@@ -98,7 +99,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
 
 - 좋아지는 것:
   - 수명 코드 한 곳이 모든 앱에 같다. 전송·워커를 더하면 서비스 하나를 등록한다.
-  - 시험(`tests/host.rs`)이 다음을 보인다: 시작·역순 멈춤, 유예 안 종료와 유예 초과, 실패 정책, 설정 우선순위, 잘못된 옵션이면 시작 거부.
+  - 시험(`tests/host.rs`, `tests/panics.rs`)이 다음을 보인다: 시작·역순 멈춤, 유예 안 종료와 유예 초과, 실패 정책, panic한 서비스가 있어도 이어지는 멈춤, 설정 우선순위, 잘못된 옵션이면 시작 거부.
 - 나빠지거나 새로 지는 부담:
   - 바깥 크레이트가 든다: `config`, `tokio-util`, `tracing-subscriber`의 `env-filter`(정규식 엔진이 함께 든다).
   - Windows 콘솔 닫기는 OS가 주는 몇 초 안에서만 정상 종료한다.

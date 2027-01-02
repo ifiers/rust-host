@@ -297,7 +297,8 @@ impl HostBuilder {
 
     /// 기록을 표준 출력 대신 이 writer로 보낸다(색 없음). 파일에 쓰고 돌려 쓰기는 앱이 고른
     /// 라이브러리가 맡는다. 예: `tracing_appender::rolling::daily(폴더, "app.log")`, 막히지 않게
-    /// 하려면 `tracing_appender::non_blocking`으로 감싸고 받은 guard를 `main`이 끝까지 쥔다(guard를 호스트에 맡기려면 [`log_writer_with_guard`](Self::log_writer_with_guard)).
+    /// 하려면 `tracing_appender::non_blocking`으로 감싸고 받은 guard를 `main`이 끝까지 쥔다(guard를
+    /// 호스트에 맡기려면 [`log_writer_with_guard`](Self::log_writer_with_guard)).
     ///
     /// `.logging(false)`면 쓰지 않는다. 프로세스에 구독자가 이미 있으면(시험, 앱이 먼저 켬) 그것을
     /// 두고 이 writer는 버린 뒤 그 구독자로 `warn`을 남긴다.

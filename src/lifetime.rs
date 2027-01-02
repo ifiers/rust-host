@@ -11,7 +11,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::builder::{Environment, HostBuilder, LogGuard};
 use crate::service::{
-    Entry, Failure, OnFailure, Running, RunningTask, Services, StartContext, StopContext,
+    Entry, Failure, OnFailure, Running, RunningTask, Services, StartContext, StopContext, contain,
 };
 use crate::{BoxError, HostError};
 
@@ -119,8 +119,8 @@ impl Host {
 
     /// `shutdown`이 끝날 때까지 돈다(시험·내장용).
     ///
-    /// 1. 등록 순서대로 `start`. 하나라도 실패하면 시작한 것을 역순으로 멈추고 `Err`(실패한 서비스의
-    ///    `stop`은 부르지 않는다).
+    /// 1. 등록 순서대로 `start`. 하나라도 실패하면(`Err`, panic) 시작한 것을 역순으로 멈추고 `Err`
+    ///    (실패한 서비스의 `stop`은 부르지 않는다).
     ///    시작하는 동안에도 2의 셋을 듣는다. 먼저 오면 시작 중이던 서비스의 `start`를 버리고 3으로
     ///    간다. 그 서비스도 `stop`을 부른다(시작 중 잡은 것을 놓게). 다만 기다림 없이 바로 끝나는
     ///    `start`([`crate::background`] 등)는 끊지 않는다. 그런 서비스만 이어지면 신호나 실패가 이미
@@ -171,7 +171,7 @@ impl Host {
         let mut started: Vec<Started> = Vec::with_capacity(entries.len());
         let mut ended_early = None;
         for entry in entries {
-            let name = entry.service.name().to_owned();
+            let name = entry.name.clone();
             let stopping = root.child_token();
             let cx = StartContext {
                 service: name.clone(),
@@ -193,7 +193,7 @@ impl Host {
             // 곧 끝나는 시작은 끝까지 하고, 걸리는 동안 온 신호는 기다리지 않는다.
             let started_or_ended = tokio::select! {
                 biased;
-                result = entry.service.start(&cx) => Ok(result),
+                result = contain(&name, || entry.service.start(&cx)) => Ok(result),
                 ending = wait_ending(shutdown.as_mut(), &stop, &mut failures) => Err(ending),
             };
             match started_or_ended {
@@ -319,7 +319,7 @@ async fn stop_all(
     let mut waiting: Vec<_> = started
         .into_iter()
         .map(|started| {
-            let name = started.entry.service.name().to_owned();
+            let name = started.entry.name.clone();
             stop_one(started, deadline.child_token(), unstopped.enter(name))
         })
         .map(Box::pin)
@@ -375,13 +375,13 @@ async fn stop_one(started: Started, deadline: CancellationToken, _unstopped: Run
         mut entry,
         stopping,
     } = started;
-    let name = entry.service.name().to_owned();
+    let name = entry.name.clone();
     stopping.cancel();
     let cx = StopContext {
         deadline: deadline.clone(),
     };
     let stop_timeout = entry.stop_timeout;
-    let mut stop = entry.service.stop(&cx);
+    let mut stop = Box::pin(contain(&name, || entry.service.stop(&cx)));
     let stopped = match stop_timeout {
         None => Some(stop.await),
         Some(limit) => match tokio::time::timeout(limit, &mut stop).await {

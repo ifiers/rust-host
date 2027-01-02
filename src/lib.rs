@@ -85,7 +85,7 @@ pub enum HostError {
     Start {
         /// 서비스 이름.
         service: String,
-        /// 서비스가 돌려준 원인 오류.
+        /// 서비스가 돌려준 원인 오류(panic이면 `panicked: ..`).
         error: BoxError,
     },
     /// `StopHost` 정책 서비스가 띄운 일이 실패했다(도는 중이거나, 멈추는 중 마지막 일에서).
@@ -95,7 +95,7 @@ pub enum HostError {
         service: String,
         /// 띄운 일의 이름.
         task: String,
-        /// 일이 돌려준 원인 오류(panic이면 그 글).
+        /// 일이 돌려준 원인 오류(panic이면 `panicked: ..`).
         error: BoxError,
     },
 }
