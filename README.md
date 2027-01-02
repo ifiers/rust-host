@@ -26,6 +26,7 @@ Rust 1.100 이상이 필요하다. `Cargo.lock`을 커밋하면 태그가 가리
 
 ```rust
 use std::error::Error;
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -91,13 +92,14 @@ async fn main() -> ExitCode {
 
 /// 오류를 원인 사슬까지 찍고 종료 코드를 고른다.
 fn fail(error: &HostError) -> ExitCode {
-    eprint!("error: {error}");
+    let mut text = format!("error: {error}");
     let mut cause = error.source();
     while let Some(inner) = cause {
-        eprint!(": {inner}");
+        text.push_str(&format!(": {inner}"));
         cause = inner.source();
     }
-    eprintln!();
+    // `eprintln!`은 표준 오류가 닫혀 있으면 panic해 종료 코드가 101이 된다.
+    let _ = writeln!(std::io::stderr(), "{text}");
     ExitCode::from(error.exit_code())
 }
 ```
