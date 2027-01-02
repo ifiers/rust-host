@@ -9,9 +9,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::HostError;
 use crate::builder::{Environment, HostBuilder, LogGuard};
-use crate::service::{Entry, Failure, OnFailure, Services, StartContext, StopContext};
+use crate::service::{Entry, Failure, OnFailure, Running, Services, StartContext, StopContext};
+use crate::{BoxError, HostError};
 
 /// 앱을 멈추게 할 손잡이(.NET `IHostApplicationLifetime.StopApplication`과 `Environment.ExitCode`).
 ///
@@ -116,11 +116,12 @@ impl Host {
     ///    간다. 그 서비스도 `stop`을 부른다(시작 중 잡은 것을 놓게).
     ///    시작 중 종료 코드를 정하는 약속: `start`에서 `cx.lifetime().stop_with(까닭, 코드)`를 부르고
     ///    `Ok`를 돌려준다. 뒤 서비스는 시작하지 않고, `run`은 `Ok`, [`Lifetime::exit_code`]는 그 코드다.
-    ///    `Err`를 돌려주면 `HostError::Start`가 원인을 `source`로 실어 실행 파일이 원인 사슬로 고를 수도 있다.
+    ///    코드를 정하지 않고 `Err`를 돌려주면 `HostError::Start`가 원인을 `source`로 실어 실행 파일이 원인
+    ///    사슬로 고를 수도 있다. 누구든 0이 아닌 코드를 먼저 정했으면 그 뒤의 시작 실패는 기록만 한다.
     /// 2. `application started`를 남기고 `shutdown`, `StopHost` 서비스의 실패,
     ///    [`Lifetime::stop_application`] 가운데 먼저 온 것을 기다린다.
     /// 3. 모든 서비스의 멈춤 토큰을 취소하고, 역순으로 `stop`, 띄운 일을 기다린다. 이 전체에
-    ///    유예가 있고, 넘으면 `deadline`을 취소하고 못 멈춘 서비스를 `warn`으로 남긴 뒤 돌아온다.
+    ///    유예가 있고, 넘으면 `deadline`을 취소하고 못 멈춘 서비스와 일을 `warn`으로 남긴 뒤 돌아온다.
     ///    그 사이 `StopHost` 서비스가 띄운 일이 실패하면(마지막 비우기 등) 신호로 멈췄어도 `Err`다.
     ///    앱이 [`Lifetime::stop_with`]로 0이 아닌 코드를 정했으면 기록만 하고 그 코드를 둔다.
     ///
@@ -133,6 +134,7 @@ impl Host {
         let root = CancellationToken::new();
         let _stop_workers_if_dropped = root.clone().drop_guard();
         let tracker = TaskTracker::new();
+        let running = Running::default();
         // 상한 없는 채널의 예외: 띄운 일 하나가 많아야 한 번 보내므로 쌓이는 수가 띄운 일 수에 묶인다.
         // 상한을 두면 실패 알림을 버리거나 일이 끝나지 못하고 막힌다.
         let (failures_tx, mut failures) = mpsc::unbounded_channel::<Failure>();
@@ -157,6 +159,7 @@ impl Host {
                 service: name.clone(),
                 stopping: root.child_token(),
                 tracker: tracker.clone(),
+                running: running.clone(),
                 failures: failures_tx.clone(),
                 on_failure: entry.on_failure,
                 lifetime: self.lifetime.clone(),
@@ -179,18 +182,13 @@ impl Host {
                 Ok(Ok(())) => started.push(entry),
                 Ok(Err(error)) => {
                     tracing::error!(service = %name, error = %crate::chain(error.as_ref()), "service failed to start");
-                    // `run`이 `Err`라 실행 파일은 이 코드를 쓰지 않는다. 뒤늦은 요청을 막으려고 둔다.
-                    self.lifetime.settle("service failed to start", 1);
-                    tracing::info!("application stopping");
-                    root.cancel();
-                    stop_all(started, &tracker, self.shutdown_timeout).await;
-                    // 돌려줄 오류는 시작 실패다. 멈추다 실패한 일은 기록만 남긴다.
-                    failed_while_stopping(&mut failures);
-                    tracing::info!("application stopped");
-                    return Err(HostError::Start {
+                    // 이 서비스와 시작하지 않을 서비스는 여기서 버려진다. 멈출 때까지 쥐고 있으면, 그들이
+                    // 쥔 것(채널의 보내는 쪽 등)이 사라지기를 기다리는 앞의 워커가 끝나지 못한다.
+                    ended_early = Some(Ending::NotStarted {
                         service: name,
                         error,
                     });
+                    break;
                 }
                 Err(ending) => {
                     tracing::warn!(service = %name, "stopping before this service finished starting");
@@ -221,7 +219,9 @@ impl Host {
         // 앱이 0이 아닌 코드를 정한 뒤에 난 실패는 그 코드를 바꾸지 않는다(멈추는 동안 난 실패와 같다).
         // 둘이 거의 함께 오면 실패를 먼저 볼 수도 있어 여기서 가린다.
         let ending = match ending {
-            Ending::Failed(_) if self.lifetime.exit_code() != 0 => Ending::Stop,
+            Ending::Failed(_) | Ending::NotStarted { .. } if self.lifetime.exit_code() != 0 => {
+                Ending::Stop
+            }
             ending => ending,
         };
         let failed = match ending {
@@ -242,28 +242,36 @@ impl Host {
             Ending::Failed(failure) => {
                 // 실패면 `run`이 `Err`라 실행 파일은 이 코드를 쓰지 않는다. 뒤늦은 요청을 막으려고 둔다.
                 self.lifetime.settle("service failed", 1);
-                Some(failure)
+                Some(failure.into())
+            }
+            Ending::NotStarted { service, error } => {
+                self.lifetime.settle("service failed to start", 1);
+                Some(HostError::Start { service, error })
             }
         };
 
         tracing::info!("application stopping");
         root.cancel();
-        stop_all(started, &tracker, self.shutdown_timeout).await;
+        stop_all(started, &tracker, &running, self.shutdown_timeout).await;
         // 멈추는 동안(마지막 비우기 등) 실패한 일도 정책대로 다룬다. 먼저 온 실패가 이긴다.
         // 앱이 `stop_with`로 0이 아닌 코드를 정했으면 그 코드가 남는다(실패는 기록만).
         let failed_late = failed_while_stopping(&mut failures);
-        let failed = failed.or(failed_late.filter(|_| self.lifetime.exit_code() == 0));
+        let failed_late = failed_late.filter(|_| self.lifetime.exit_code() == 0);
+        let failed = failed.or(failed_late.map(HostError::from));
         tracing::info!("application stopped");
         // 마지막 기록까지 내보낸 뒤 guard를 버린다(막히지 않는 writer가 남은 줄을 쓴다).
         drop(self.log_guard.take());
 
-        match failed {
-            Some(failure) => Err(HostError::ServiceFailed {
-                service: failure.service,
-                task: failure.task,
-                error: failure.error,
-            }),
-            None => Ok(()),
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+impl From<Failure> for HostError {
+    fn from(failure: Failure) -> Self {
+        Self::ServiceFailed {
+            service: failure.service,
+            task: failure.task,
+            error: failure.error,
         }
     }
 }
@@ -274,12 +282,17 @@ pub(crate) const HURRY: Duration = Duration::from_secs(1);
 /// 역순으로 멈추고 띄운 일을 기다린다. 전체에 유예가 있다.
 ///
 /// 유예가 다 되면 `deadline`을 취소해 서비스에 서두르라고 알리고 [`HURRY`]만큼 더 기다린 뒤, 그래도
-/// 못 멈춘 서비스를 `warn`으로 남기고 돌아온다(남은 비동기 일은 런타임이 끝날 때 버려진다.
+/// 못 멈춘 서비스와 안 끝난 일(`서비스/일`)을 `warn`으로 남기고 돌아온다(남은 비동기 일은 런타임이 끝날 때 버려진다.
 /// `spawn_blocking`으로 띄운 일은 런타임이 끝나기를 기다린다).
 ///
 /// 서비스에 자기 멈춤 마감(`ServiceOptions::stop_timeout`)이 있으면 그 서비스의 `deadline`만 먼저
 /// 취소하고 [`HURRY`]만큼 더 기다린 뒤, 그래도 안 끝나면 `warn`을 남기고 다음 서비스로 간다.
-async fn stop_all(mut started: Vec<Entry>, tracker: &TaskTracker, grace: Duration) {
+async fn stop_all(
+    mut started: Vec<Entry>,
+    tracker: &TaskTracker,
+    running: &Running,
+    grace: Duration,
+) {
     let deadline = CancellationToken::new();
     let pending: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(
         started
@@ -319,10 +332,11 @@ async fn stop_all(mut started: Vec<Entry>, tracker: &TaskTracker, grace: Duratio
                 }
                 None => tracing::warn!(service = %name, "service still stopping; moving on"),
             }
+            // 역순으로 멈추므로 방금 멈춘 것이 맨 뒤다.
             pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|n| n != &name);
+                .pop();
         }
         tracker.close();
         tracker.wait().await;
@@ -335,13 +349,13 @@ async fn stop_all(mut started: Vec<Entry>, tracker: &TaskTracker, grace: Duratio
     tracing::warn!(
         grace_secs = grace.as_secs(),
         services = ?pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-        tasks = tracker.len(),
+        tasks = ?running.names(),
         "shutdown grace elapsed; asking services to hurry"
     );
     if tokio::time::timeout(HURRY, &mut stopping).await.is_err() {
         tracing::warn!(
             services = ?pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            tasks = tracker.len(),
+            tasks = ?running.names(),
             "services still running; stopping anyway"
         );
     }
@@ -352,6 +366,11 @@ enum Ending {
     Shutdown,
     Stop,
     Failed(Failure),
+    /// 시작하지 못한 서비스가 있다.
+    NotStarted {
+        service: String,
+        error: BoxError,
+    },
 }
 
 /// 종료 신호, 멈춤 요청, `StopHost` 실패 가운데 먼저 온 것. 셋 다 취소해도 안전하다.

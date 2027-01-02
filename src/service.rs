@@ -2,6 +2,7 @@
 
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -131,11 +132,50 @@ pub(crate) struct Failure {
     pub(crate) on_failure: OnFailure,
 }
 
+/// 띄워서 아직 안 끝난 일의 이름(`서비스/일`). 유예가 지났을 때 무엇이 남았는지 기록하려고 둔다.
+#[derive(Clone, Default)]
+pub(crate) struct Running(Arc<Mutex<Vec<String>>>);
+
+impl Running {
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.lock().clone()
+    }
+
+    /// 이름을 올린다. 돌려준 것을 버리면 내린다.
+    fn enter(&self, name: String) -> RunningTask {
+        self.lock().push(name.clone());
+        RunningTask {
+            running: self.clone(),
+            name,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct RunningTask {
+    running: Running,
+    name: String,
+}
+
+impl Drop for RunningTask {
+    fn drop(&mut self) {
+        let mut names = self.running.lock();
+        // 이름이 같은 일이 여럿이면 하나만 내린다.
+        if let Some(at) = names.iter().position(|name| *name == self.name) {
+            names.swap_remove(at);
+        }
+    }
+}
+
 /// `start`가 받는 것.
 pub struct StartContext {
     pub(crate) service: String,
     pub(crate) stopping: CancellationToken,
     pub(crate) tracker: TaskTracker,
+    pub(crate) running: Running,
     pub(crate) failures: mpsc::UnboundedSender<Failure>,
     pub(crate) on_failure: OnFailure,
     pub(crate) lifetime: Lifetime,
@@ -161,11 +201,13 @@ impl StartContext {
     {
         // 일이 끝나면 미래값을 바로 버린다(실패를 알리기 전에 일이 쥔 것을 놓게).
         let mut work = Box::pin(async move { future.await.err() });
+        let running = self.running.enter(format!("{}/{task}", self.service));
         let failures = self.failures.clone();
         let service = self.service.clone();
         let task = task.to_owned();
         let on_failure = self.on_failure;
         self.tracker.spawn(async move {
+            let _running = running;
             // panic을 여기서 잡는다. 일을 따로 띄워 `JoinError`로 받으면 `tracker`가 abort한 일이
             // 정리되기를 기다리지 못한다. panic한 미래값은 다시 poll하지 않는다(`AssertUnwindSafe`).
             let ended =
