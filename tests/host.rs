@@ -796,6 +796,87 @@ fn a_missing_field_is_an_error_even_inside_an_optional_group() {
     assert!(error.to_string().contains("_key"), "{error}");
 }
 
+fn build_with_file(name: &str, json: &str) -> Result<Host, HostError> {
+    let root = empty_root(name);
+    std::fs::write(root.join("appsettings.json"), json).unwrap();
+    builder(name).content_root(root).build()
+}
+
+#[test]
+fn the_grace_must_be_a_whole_number() {
+    // `config`는 `true`와 `on`을 1로, 2.7을 3으로 바꾼다. 그대로 두면 유예가 조용히 달라진다.
+    for value in ["true", "on", "1.9", "-1", "5s", ""] {
+        let error = builder("grace-value")
+            .args([format!("--host.shutdown_timeout_secs={value}")])
+            .build()
+            .err()
+            .unwrap_or_else(|| panic!("{value:?}"));
+        assert_eq!(error.exit_code(), 2, "{value:?}");
+    }
+    for value in ["true", "2.7", "-1", "null"] {
+        let json = format!(r#"{{ "host": {{ "shutdown_timeout_secs": {value} }} }}"#);
+        let error = build_with_file("grace-json", &json)
+            .err()
+            .unwrap_or_else(|| panic!("{value}"));
+        assert_eq!(error.exit_code(), 2, "{value}");
+    }
+    for value in ["7", r#""7""#] {
+        let json = format!(r#"{{ "host": {{ "shutdown_timeout_secs": {value} }} }}"#);
+        let host = build_with_file("grace-json", &json).unwrap();
+        assert_eq!(host.shutdown_timeout(), Duration::from_secs(7));
+    }
+}
+
+#[test]
+fn a_section_spelled_in_another_case_refuses_to_start() {
+    // .NET의 `appsettings.json`은 `"Logging"`이라고 적는다. 그대로 옮기면 섹션이 통째로 무시된다.
+    for json in [
+        r#"{ "Logging": { "level": "debug" } }"#,
+        r#"{ "HOST": { "shutdown_timeout_secs": 7 } }"#,
+    ] {
+        let error = build_with_file("section-case", json).err().expect(json);
+        assert!(matches!(&error, HostError::Options { .. }), "{error}");
+    }
+}
+
+#[test]
+fn a_blank_environment_name_refuses_to_start() {
+    for name in ["", " ", "Development "] {
+        let from_args = read_sample(
+            empty_root("env-blank"),
+            &[],
+            &[&format!("--environment={name}")],
+        );
+        let from_env = read_sample(empty_root("env-blank"), &[("APP_ENVIRONMENT", name)], &[]);
+        for result in [from_args, from_env] {
+            assert!(
+                matches!(&result, Err(HostError::Config(why)) if why.contains("environment")),
+                "{name:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_settings_file_that_cannot_be_read_refuses_to_start() {
+    // 권한이나 잠금으로 못 읽는 것을 대신해, 어느 플랫폼에서나 읽을 수 없는 폴더를 둔다.
+    for file in ["appsettings.json", "appsettings.Production.json"] {
+        let root = empty_root("unreadable");
+        std::fs::create_dir(root.join(file)).unwrap();
+
+        let error = builder("unreadable-other")
+            .content_root(root)
+            .build()
+            .err()
+            .expect(file);
+
+        assert!(
+            matches!(&error, HostError::Config(why) if why.contains(file)),
+            "{error}"
+        );
+    }
+}
+
 type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
 
 /// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.
