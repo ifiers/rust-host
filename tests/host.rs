@@ -277,39 +277,22 @@ impl Drop for TellOnDrop {
     }
 }
 
-/// 띄운 일의 손잡이를 바로 abort한다.
-struct AbortsItsTask(Option<TellOnDrop>);
-
-impl HostedService for AbortsItsTask {
-    fn name(&self) -> &str {
-        "aborts"
-    }
-
-    fn start<'a>(&'a mut self, cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
-        let guard = self.0.take();
-        Box::pin(async move {
-            let handle = cx.spawn("forever", async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-                Ok(())
-            });
-            handle.abort();
-            Ok(())
-        })
-    }
-
-    fn stop<'a>(&'a mut self, _cx: &'a StopContext) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn aborting_a_spawned_handle_stops_the_task_itself() {
     let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let host = builder("abort")
         .configure_services(move |_, services| {
-            services.add(AbortsItsTask(Some(TellOnDrop(Some(dropped_tx)))));
+            let mut guard = Some(TellOnDrop(Some(dropped_tx)));
+            services.add(Custom::new("aborts", &Log::default(), move |cx| {
+                let guard = guard.take();
+                let handle = cx.spawn("forever", async move {
+                    let _guard = guard;
+                    std::future::pending().await
+                });
+                handle.abort();
+                Box::pin(async { Ok(()) })
+            }));
             Ok(())
         })
         .build()
@@ -858,6 +841,21 @@ fn a_blank_environment_name_refuses_to_start() {
 }
 
 #[test]
+fn the_environment_name_written_like_a_setting_refuses_to_start() {
+    // 밑줄이 둘이면 설정 키가 되어, 환경 이름은 조용히 `Production`으로 남는다.
+    let result = read_sample(
+        empty_root("env-two-underscores"),
+        &[("APP__ENVIRONMENT", "Development")],
+        &[],
+    );
+
+    assert!(
+        matches!(&result, Err(HostError::Config(why)) if why.contains("APP_ENVIRONMENT")),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn a_settings_file_that_cannot_be_read_refuses_to_start() {
     // 권한이나 잠금으로 못 읽는 것을 대신해, 어느 플랫폼에서나 읽을 수 없는 폴더를 둔다.
     for file in ["appsettings.json", "appsettings.Production.json"] {
@@ -898,19 +896,27 @@ fn a_key_set_as_both_a_value_and_a_section_refuses_to_start() {
     // 한 계층 안에서는 어느 쪽이 남을지 해시 순서에 달려, 실행마다 시작하거나 거부하게 된다.
     let from_args = builder("overlap-args").args(["--a=1", "--a.b=2"]);
     let from_env = builder("overlap-env").env_vars([("APP__A", "1"), ("APP__A__B__C", "2")]);
+    let from_index = builder("overlap-index").args(["--a=1", "--a[0].b=2"]);
+    let list_and_section = builder("overlap-list").args(["--a[0]=1", "--a.b=2"]);
     let from_defaults = builder("overlap-defaults")
         .default_value("a.b", "1")
         .default_value("a", "2");
-    for builder in [from_args, from_env, from_defaults] {
+    for builder in [
+        from_args,
+        from_env,
+        from_index,
+        list_and_section,
+        from_defaults,
+    ] {
         let error = builder.build().err().expect("the keys overlap");
         assert!(
-            matches!(&error, HostError::Config(why) if why.contains("`a`") && why.contains("`a.b")),
+            matches!(&error, HostError::Config(why) if why.contains("`a") && why.contains("cannot both be set")),
             "{error}"
         );
     }
     // 이름이 겹쳐 보일 뿐인 키와, 계층이 다른 것은 받는다.
     builder("overlap-none")
-        .args(["--a=1", "--ab.c=2"])
+        .args(["--a=1", "--ab.c=2", "--list[0]=1", "--list[1]=2"])
         .env_vars([("APP__A__B", "3")])
         .build()
         .expect("no overlap within a layer");
@@ -1261,6 +1267,58 @@ fn a_switch_without_a_value_does_not_swallow_the_next_switch() {
         "{:?}",
         result.err()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_right_after_stop_with_does_not_replace_the_code_the_app_chose() {
+    // 멈춤 요청과 실패가 함께 기다리고 있을 때 어느 것을 먼저 보느냐로 결과가 갈리면 안 된다.
+    for _ in 0..32 {
+        let host = builder("stop-with-then-fail")
+            .configure_services(|_, services| {
+                services.add(Custom::new("worker", &Log::default(), |cx| {
+                    let lifetime = cx.lifetime();
+                    cx.spawn("work", async move {
+                        lifetime.stop_with("schema is newer than this build", 78);
+                        Err("cannot go on".into())
+                    });
+                    Box::pin(async { Ok(()) })
+                }));
+                Ok(())
+            })
+            .build()
+            .unwrap();
+        let lifetime = host.lifetime();
+
+        let result = host.run_until(std::future::pending()).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(lifetime.exit_code(), 78);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_before_the_background_future_is_made_counts_as_a_failure() {
+    let log = Log::default();
+    let l = log.clone();
+    let host = builder("panic-in-closure")
+        .configure_services(move |_, services| {
+            services.add(Probe::new("web", &l));
+            services.add(background("boom", |_stopping| {
+                assert!(std::env::args().count() > 1000, "no config");
+                async { Ok(()) }
+            }));
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    let result = host.run_until(std::future::pending()).await;
+
+    assert!(
+        matches!(&result, Err(HostError::ServiceFailed { error, .. }) if error.to_string().contains("panicked: no config")),
+        "{result:?}"
+    );
+    assert_eq!(log.lines(), ["start web", "stop web"]);
 }
 
 #[tokio::test(start_paused = true)]
