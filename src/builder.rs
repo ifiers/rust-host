@@ -543,7 +543,7 @@ fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
 
 /// 키에 적는 가장 큰 배열 자리. `config`는 적은 자리까지 배열을 늘리므로, 한도가 없으면 큰 수 하나에
 /// panic하거나 메모리가 바닥난다.
-const MAX_INDEX: isize = 9999;
+const MAX_INDEX: usize = 9999;
 
 /// 한 계층의 키를 본다. 배열 자리는 `[0]`처럼 숫자만 적는다. `config`가 받는 `[00]`, `[-1]`, `[ 0 ]`까지
 /// 받으면 한 자리의 철자가 여럿이라, 같은 자리를 두 번 적은 것을 알아채지 못한다.
@@ -553,7 +553,9 @@ const MAX_INDEX: isize = 9999;
 /// 한 계층에서 같은 자리를 값(`a`), 섹션(`a.b`), 배열(`a[0]`) 가운데 둘 이상으로 적으면 거부한다.
 /// `config`가 키를 해시 순서로 쌓아, 두면 어느 쪽이 남을지 실행마다 달라진다.
 fn check_keys(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
-    let keys: BTreeSet<String> = keys.filter(|key| parse_key(key).is_ok()).collect();
+    // 숫자를 모두 0으로 바꾸어 모양만 본다. 그대로 읽으면 `isize`를 넘는 배열 자리도 키가 아닌 이름이 된다.
+    let shape = |key: &String| key.replace(|c: char| c.is_ascii_digit(), "0");
+    let keys: BTreeSet<String> = keys.filter(|key| parse_key(&shape(key)).is_ok()).collect();
     // 자리 → (바로 뒤에 오는 글자, 그렇게 적은 키). 값이면 뒤에 오는 글자가 없다.
     let mut uses: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
     for key in &keys {
@@ -562,16 +564,16 @@ fn check_keys(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
             .skip(1)
             .filter_map(|rest| rest.split(']').next())
         {
-            let number = index.trim().parse::<isize>();
-            if number
-                .as_ref()
-                .is_ok_and(|&number| number < 0 || number.to_string() != index)
-            {
+            let digits_only = index.bytes().all(|b| b.is_ascii_digit());
+            if !digits_only || (index.len() > 1 && index.starts_with('0')) {
                 return Err(HostError::Config(format!(
                     "`{key}`: write an array index as a plain number, like `[0]`"
                 )));
             }
-            if number.is_ok_and(|number| number > MAX_INDEX) {
+            if index
+                .parse()
+                .map_or(true, |number: usize| number > MAX_INDEX)
+            {
                 return Err(HostError::Config(format!(
                     "`{key}`: an array index must be at most {MAX_INDEX}"
                 )));

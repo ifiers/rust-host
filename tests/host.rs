@@ -1195,7 +1195,8 @@ fn a_number_outside_the_range_of_its_field_refuses_to_start() {
 #[test]
 fn an_array_index_too_large_to_fill_refuses_to_start() {
     // `config`는 그 자리까지 배열을 늘린다. 그대로 두면 `Err` 대신 panic하거나 메모리가 바닥난다.
-    for index in ["10000", "9223372036854775806"] {
+    // 마지막 것은 `isize`를 넘어 `config`가 키로 읽지 못한다. 파일에서는 그런 키를 조용히 무시한다.
+    for index in ["10000", "9223372036854775806", "9223372036854775808"] {
         let key = format!("list[{index}]");
         let from_args = builder("index-large").args([format!("--{key}=a")]).build();
         let from_defaults = builder("index-large").default_value(&key, "a").build();

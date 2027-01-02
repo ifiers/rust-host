@@ -160,7 +160,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - 환경 변수 `APP__..`의 이름이나 값, 또는 `APP_ENVIRONMENT`의 값이 유니코드가 아니다.
 - 환경 변수 `APP__..`의 나머지를 키로 읽을 수 없다(`APP__TICK__INTERVAL_MS__`). 또는 두 환경 변수가 같은 키를 뜻한다(`APP__A__B`와 `APP__A.B`).
 - 키의 배열 자리를 `[0]`처럼 적지 않았거나(`[00]`, `[-1]`) 9999보다 크게 적었다.
-- 한 파일 안에서, 또는 환경 변수끼리, 명령줄끼리, `.default_value`끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`).
+- 한 파일 안에서, 또는 환경 변수끼리, 명령줄끼리, `.default_value`끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`). 파일에서 객체나 배열로 적은 키를 점이나 자리로 더 적은 것도 같다(`{ "a": { "b": 1 }, "a.c": 2 }`).
 
 기록은 표준 출력으로 나간다. 터미널이면 색을 쓰고, 환경 변수 `NO_COLOR`가 있으면 쓰지 않는다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다. 쓰지 못한 기록(닫힌 파이프, 꽉 찬 디스크)은 알림 없이 버리고 앱은 계속 돈다.
 
@@ -203,7 +203,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
 pwsh scripts/check.ps1
 ```
 
-버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
+버전 검사 → `cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`를 차례로 돌리고, 모두 통과하면 끝 코드 0이다. CI는 Windows와 Linux(Ubuntu)에서 돌고, macOS는 자동으로 확인하지 않는다. 설계 결정은 [docs/adr/](docs/adr/README.md)에 있다.
 
 ## 라이선스
 
