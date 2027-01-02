@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 쓴 것을 모아 두는 로그 writer.
@@ -29,10 +30,16 @@ impl Write for Captured {
     }
 }
 
-/// 시험 하나마다 비어 있는 설정 폴더(`target/tmp` 아래).
+/// 비어 있는 새 설정 폴더(`target/tmp` 아래). 부를 때마다 다른 폴더다. 이름이 같아도 함께 도는 시험이
+/// 서로의 폴더를 지우지 않는다.
 pub fn empty_root(name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("host-{name}"));
-    let _ = std::fs::remove_dir_all(&root);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("host-{name}-{call}"));
+    // 앞서 돌린 시험이 남긴 것을 지운다.
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("clear the old test dir");
+    }
     std::fs::create_dir_all(&root).expect("test dir");
     root
 }

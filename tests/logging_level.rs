@@ -16,6 +16,12 @@ fn build(level: &str) -> Result<Host, HostError> {
         .build()
 }
 
+fn assert_accepted(level: &str) {
+    if let Err(error) = build(level) {
+        panic!("{level:?}: {error}");
+    }
+}
+
 #[test]
 fn levels_and_directives_that_end_in_a_level_are_accepted() {
     for level in [
@@ -34,7 +40,7 @@ fn levels_and_directives_that_end_in_a_level_are_accepted() {
         "info,my_app::store=DEBUG",
         "my_app=0",
     ] {
-        assert!(build(level).is_ok(), "{level:?}: {:?}", build(level).err());
+        assert_accepted(level);
     }
 }
 
@@ -47,7 +53,7 @@ fn span_directives_are_left_to_the_filter() {
         "[span{a=1}]=debug",
         "info,my_app[span{a}]=trace",
     ] {
-        assert!(build(level).is_ok(), "{level:?}: {:?}", build(level).err());
+        assert_accepted(level);
     }
     // `EnvFilter`가 쉼표에서 먼저 나누므로 필드가 둘인 것은 받지 않는다.
     assert!(build("[span{a=1,b=2}]=debug").is_err());
