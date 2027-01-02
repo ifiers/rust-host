@@ -47,6 +47,11 @@ macro_rules! log {
     };
 }
 
+/// README의 예제도 컴파일되는지 본다.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod builder;
 mod lifetime;
 mod service;

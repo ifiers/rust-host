@@ -24,7 +24,7 @@ Rust 1.100 이상이 필요하다. `Cargo.lock`을 커밋하면 태그가 가리
 
 1초마다 기록을 남기고, 종료 신호를 받으면 멈추는 앱이다. `serde`(`derive`), `tokio`(`macros`, `rt-multi-thread`, `time`), `tracing`을 함께 쓴다.
 
-```rust
+```rust,no_run
 use std::error::Error;
 use std::io::Write;
 use std::process::ExitCode;

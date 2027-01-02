@@ -337,11 +337,15 @@ impl HostBuilder {
 
     /// [`log_writer_from`](Self::log_writer_from)와 같되, writer와 함께 쥘 guard를 받는다. 호스트가
     /// guard를 쥐고 있다가 `run`이 마지막 기록("application stopped")을 남긴 뒤에 버린다. 그래서
-    /// `main`이 guard를 따로 들 필요가 없다. `run` 없이 호스트를 버리면 그때 버린다.
+    /// `main`이 guard를 따로 들 필요가 없다. `run` 없이 호스트를 버리거나
+    /// 등록 단계가 실패해 `build`가 `Err`를 돌려주면 그때 버린다.
     ///
     /// guard를 버리면 그 writer의 기록도 끝난다(`non_blocking`이면 남은 줄을 쓰고 작업 스레드가
     /// 멈추며, 그 뒤 줄은 버려진다). `run`이 돌아온 뒤 `main`이 남기는 기록까지 그 writer로 보내야
     /// 하면 이 메서드 대신 [`log_writer_from`](Self::log_writer_from)을 쓰고 guard를 `main`이 쥔다.
+    ///
+    /// 한 프로세스에서 호스트를 다시 만들 때도 그렇게 한다. 구독자는 프로세스에 하나뿐이라 둘째 호스트도
+    /// 첫 호스트의 writer로 기록한다. 그 guard가 이미 버려졌으면 둘째 호스트의 기록은 알림 없이 사라진다.
     ///
     /// ```ignore
     /// Host::builder("app").log_writer_with_guard(|cx| {

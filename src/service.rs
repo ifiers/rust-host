@@ -359,11 +359,15 @@ pub struct Background<F> {
 /// 멈춤 마감이나 전체 유예가 다 된 것은 이 함수에 알리지 않는다. 그것을 보고 서둘러야 하면
 /// [`HostedService`]를 구현해 [`StopContext::deadline`]을 본다.
 ///
-/// ```ignore
+/// ```no_run
+/// # async fn pump_once() -> Result<(), host::BoxError> { Ok(()) }
+/// # async fn pump_rest() -> Result<(), host::BoxError> { Ok(()) }
+/// # fn register(services: &mut host::Services) {
 /// services.add(host::background("outbox-pump", |stopping| async move {
 ///     while !stopping.is_cancelled() { pump_once().await?; }
 ///     pump_rest().await // 뒤 서비스가 멈추면서 넣은 것까지
 /// }));
+/// # }
 /// ```
 pub fn background<F, Fut>(name: &str, run: F) -> Background<F>
 where
