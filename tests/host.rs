@@ -1347,6 +1347,56 @@ fn an_environment_name_where_it_is_not_read_refuses_to_start() {
     build_with_file("env-section", r#"{ "environment": { "city": "Seoul" } }"#).expect("a section");
 }
 
+/// 대소문자를 가리지 않는 파일 시스템에서는 그 파일을 읽는다.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settings_file_that_differs_only_in_case_refuses_to_start() {
+    for file in ["appsettings.production.json", "AppSettings.json"] {
+        let root = empty_root("file-case");
+        std::fs::write(root.join(file), "{}").expect("write");
+        let error = builder("file-case").content_root(root).build().err();
+        let error = error.expect("must refuse");
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains(file), "{error}");
+    }
+}
+
+#[test]
+fn the_environment_name_does_not_overlap_an_environment_section() {
+    builder("env-and-section")
+        .args(["--environment=Staging", "--environment.city=Seoul"])
+        .build()
+        .expect("the name is not a setting");
+}
+
+#[test]
+fn an_environment_variable_that_is_not_a_key_refuses_to_start() {
+    for name in [
+        "APP__SAMPLE__PORT__",
+        "APP__SAMPLE____PORT",
+        "APP____SAMPLE",
+        "APP__",
+        "APP__SAMPLE PORT",
+    ] {
+        let result = builder("env-not-a-key").env_vars([(name, "1")]).build();
+        let error = result.err().expect(name);
+        assert_eq!(error.exit_code(), 2, "{name}");
+        assert!(error.to_string().contains(name), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_bad_value_in_a_file_is_reported_with_the_file() {
+    let root = empty_root("bad-value");
+    std::fs::write(
+        root.join("appsettings.json"),
+        r#"{ "sample": { "port": "x" } }"#,
+    )
+    .expect("write");
+    let error = read_sample(root, &[], &[]).expect_err("must refuse");
+    assert!(error.to_string().contains("appsettings.json"), "{error}");
+}
+
 type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
 
 /// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.
