@@ -132,7 +132,15 @@ error: bad options in section `tick`: interval_ms must be at least 1
 | 키 | 기본값 | 뜻 |
 |---|---|---|
 | `host.shutdown_timeout_secs` | `10` | 멈춤 전체의 유예(초, 1~300) |
-| `logging.level` | `info` | `tracing_subscriber`의 `EnvFilter` 지시문 |
+| `logging.level` | `info` | `tracing_subscriber`의 `EnvFilter` 지시문. 쉼표로 나눈 것마다 레벨이 있어야 한다: `info,my_app=debug` |
+
+아래처럼 틀린 설정은 조용히 넘기지 않고 시작을 거부한다(종료 코드 2).
+
+- `logging.level`이 비었거나 레벨이 없는 낱말이 있다(`warning`, `my_app`). 한 모듈을 모두 켜려면 `my_app=trace`라고 적는다. `[span]` 지시문은 레벨이 없어도 된다.
+- `host.shutdown_timeout_secs`가 정수가 아니다.
+- 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
+- 환경 이름이 비었거나 앞뒤에 공백이 있다.
+- `appsettings*.json`이 있지만 읽을 수 없다.
 
 기록은 표준 출력으로 나간다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.
 

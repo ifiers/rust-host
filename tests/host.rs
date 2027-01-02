@@ -797,9 +797,10 @@ fn a_missing_field_is_an_error_even_inside_an_optional_group() {
 }
 
 fn build_with_file(name: &str, json: &str) -> Result<Host, HostError> {
+    let builder = builder(name); // 폴더를 비운 뒤에 파일을 쓴다
     let root = empty_root(name);
     std::fs::write(root.join("appsettings.json"), json).unwrap();
-    builder(name).content_root(root).build()
+    builder.content_root(root).build()
 }
 
 #[test]

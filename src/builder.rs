@@ -1,14 +1,16 @@
 //! 호스트 빌더: 설정 계층, 환경 이름, 옵션, 로깅, 등록 단계.
 
 use std::collections::HashMap;
-use std::io::IsTerminal;
+use std::fmt;
+use std::io::{ErrorKind, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use config::{Config, Environment as EnvSource, File, FileFormat};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use config::{Config, Environment as EnvSource, File, FileFormat, ValueKind};
+use serde::de::{self, DeserializeOwned, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -38,11 +40,16 @@ impl Environment {
     /// 잘 알려진 이름(`Development`, `Staging`, `Production`)은 대소문자와 상관없이
     /// 파일 이름(`appsettings.Development.json`)과 같은 철자로 맞춘다. 대소문자를 가리는
     /// 파일 시스템에서 `development`가 그 파일을 놓치지 않게 하려는 것이다.
-    fn named(name: String) -> Self {
+    fn named(name: String) -> Result<Self, HostError> {
+        if name.is_empty() || name.trim() != name {
+            return Err(HostError::Config(format!(
+                "environment name {name:?} is empty or has surrounding spaces"
+            )));
+        }
         let known = ["Development", "Staging", "Production"]
             .into_iter()
             .find(|known| known.eq_ignore_ascii_case(&name));
-        Self(known.map_or(name, str::to_owned))
+        Ok(Self(known.map_or(name, str::to_owned)))
     }
 
     /// 이름.
@@ -73,12 +80,24 @@ impl HostContext {
         &self.environment
     }
 
-    /// 옵션 묶음을 읽고 검증한다. 틀리면 [`HostError::Options`].
+    /// 옵션 묶음을 읽고 검증한다. 틀리면 [`HostError::Options`]. 대소문자만 다른 섹션(파일의
+    /// `"Logging"` 등)이 있어도 틀린 것이다. 두면 그 섹션이 통째로 무시된다.
     pub fn options<T: Options>(&self) -> Result<T, HostError> {
         let bad = |reason: String| HostError::Options {
             section: T::SECTION,
             reason,
         };
+        let sections = match &self.config.cache.kind {
+            ValueKind::Table(sections) => Some(sections),
+            _ => None,
+        };
+        if let Some(name) = sections
+            .into_iter()
+            .flat_map(|s| s.keys())
+            .find(|name| name.as_str() != T::SECTION && name.eq_ignore_ascii_case(T::SECTION))
+        {
+            return Err(bad(format!("section is spelled {name:?}")));
+        }
         let value: T = match self.config.get::<T>(T::SECTION) {
             Ok(value) => value,
             Err(config::ConfigError::NotFound(_)) => Config::default()
@@ -122,6 +141,7 @@ pub struct HostBuilder {
 #[serde(default, deny_unknown_fields)]
 struct HostOptions {
     /// 멈춤 전체의 유예(초).
+    #[serde(deserialize_with = "whole_number")]
     shutdown_timeout_secs: u64,
 }
 
@@ -131,6 +151,36 @@ impl Default for HostOptions {
             shutdown_timeout_secs: 10,
         }
     }
+}
+
+/// 정수만 받는다. `config`에 맡기면 `true`와 `on`은 1, 2.7은 3이 된다.
+fn whole_number<'de, D: Deserializer<'de>>(value: D) -> Result<u64, D::Error> {
+    struct Whole;
+
+    impl Visitor<'_> for Whole {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a whole number")
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
+            Ok(value)
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<u64, E> {
+            u64::try_from(value).map_err(|_| E::invalid_value(Unexpected::Signed(value), &self))
+        }
+
+        // 환경 변수와 명령줄의 값은 글자로 온다.
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<u64, E> {
+            value
+                .parse()
+                .map_err(|_| E::invalid_value(Unexpected::Str(value), &self))
+        }
+    }
+
+    value.deserialize_any(Whole)
 }
 
 impl Options for HostOptions {
@@ -148,7 +198,7 @@ impl Options for HostOptions {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct LoggingOptions {
-    /// `tracing_subscriber::EnvFilter` 지시문. 예: `info`, `info,my_app=debug`.
+    /// `tracing_subscriber::EnvFilter` 지시문. 예: `info`, `info,my_app=debug`. [`log_filter`]가 본다.
     level: String,
 }
 
@@ -329,7 +379,7 @@ impl HostBuilder {
                         .cloned()
                 })
                 .unwrap_or_else(|| "Production".to_owned()),
-        );
+        )?;
 
         let root = match self.content_root {
             Some(root) => root,
@@ -473,6 +523,18 @@ fn layered_config(
     cli: &[(String, String)],
 ) -> Result<Config, HostError> {
     let config_error = |e: config::ConfigError| HostError::Config(e.to_string());
+    let file = |name: String| {
+        let path = root.join(name);
+        // `required(false)`는 읽지 못하는 파일(권한, 잠금)도 없는 것으로 친다. 정말 없을 때만 건너뛴다.
+        match std::fs::read(&path) {
+            Ok(_) => Ok(Some(File::from(path).format(FileFormat::Json))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(HostError::Config(format!(
+                "cannot read {}: {e}",
+                path.display()
+            ))),
+        }
+    };
     let mut builder = Config::builder();
     for (key, value) in defaults {
         builder = builder
@@ -480,16 +542,11 @@ fn layered_config(
             .map_err(config_error)?;
     }
     builder = builder
-        .add_source(
-            File::from(root.join("appsettings.json"))
-                .format(FileFormat::Json)
-                .required(false),
-        )
-        .add_source(
-            File::from(root.join(format!("appsettings.{}.json", environment.name())))
-                .format(FileFormat::Json)
-                .required(false),
-        )
+        .add_source(Vec::from_iter(file("appsettings.json".to_owned())?))
+        .add_source(Vec::from_iter(file(format!(
+            "appsettings.{}.json",
+            environment.name()
+        ))?))
         .add_source(
             EnvSource::with_prefix(prefix)
                 .prefix_separator("__")
@@ -507,9 +564,28 @@ fn layered_config(
     builder.build().map_err(config_error)
 }
 
+/// `logging.level`을 `EnvFilter`로. 지시문은 레벨(`info`)이나 `대상=레벨`이어야 한다.
+///
+/// `EnvFilter`는 레벨이 아닌 낱말(`warning`)을 대상 이름으로, 빈 값을 아무것도 켜지 않음으로 보아,
+/// `ERROR`까지 꺼진 채 시작하게 된다. span을 고르는 지시문(`[..]`)은 `EnvFilter`에 맡긴다.
 fn log_filter(level: &str) -> Result<EnvFilter, HostError> {
-    EnvFilter::try_new(level)
-        .map_err(|e| HostError::Config(format!("logging.level {level:?}: {e}")))
+    let filter = EnvFilter::try_new(level)
+        .map_err(|e| HostError::Config(format!("logging.level {level:?}: {e}")))?;
+    let mut directives = level.split(',').filter(|d| !d.is_empty()).peekable();
+    if directives.peek().is_none() {
+        return Err(HostError::Config("logging.level is empty".to_owned()));
+    }
+    for directive in directives.filter(|d| !d.contains('[')) {
+        let ends_in = directive.rsplit('=').next().unwrap_or_default();
+        // `LevelFilter`는 빈 글자를 `error`로 읽는다(`my_app=`).
+        if ends_in.is_empty() || ends_in.parse::<LevelFilter>().is_err() {
+            return Err(HostError::Config(format!(
+                "logging.level {level:?}: {directive:?} has no level (off, error, warn, info, debug, trace, 0-5); \
+                 to turn on one module write it like \"my_app=trace\""
+            )));
+        }
+    }
+    Ok(filter)
 }
 
 fn init_logging(filter: EnvFilter, writer: Option<BoxMakeWriter>) {

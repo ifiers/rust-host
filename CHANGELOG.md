@@ -16,8 +16,7 @@
 - 프로세스가 앞서 `tracing::subscriber::with_default`를 쓴 적이 있으면, 전역 구독자가 없어도 `log_writer*`로 준 writer를 쓰지 않고 표준 출력에 기록한다.
 - 종료 신호는 첫 서비스의 `start`가 처음 기다릴 때부터 듣는다. 그 전에 온 신호는 정상 종료를 거치지 않는다.
 - 서비스의 `start`나 `stop`이 panic하면 나머지 서비스의 `stop`이 불리지 않는다. `StartContext::spawn`으로 띄운 일의 panic은 실패로 다뤄진다.
-- `APP_ENVIRONMENT`가 빈 값이면 `Production`이 아니라 빈 환경 이름이 된다.
-- `appsettings*.json`이 있지만 읽을 수 없으면(권한, 다른 프로세스의 잠금) 없는 파일처럼 건너뛰고 시작한다. 기록도 남지 않는다.
+- 앱 옵션의 정수 필드에 `true`·`on`·`yes`를 적으면 1, `false`·`off`·`no`를 적으면 0이 되고, 파일에 적은 소수는 반올림된다(`config` 크레이트의 변환). 호스트의 `host.shutdown_timeout_secs`는 거부한다. 앱 옵션은 `validate`에서 범위를 본다.
 - 옵션 값의 타입이 틀리면 오류에 섹션 이름만 나오고 어느 키인지 나오지 않는다.
 - 앞서 `log` 크레이트의 로거가 켜져 있으면, `log_writer*`로 준 writer를 쓰면서도 쓰지 않는다는 `warn`을 남긴다.
 - 이름이 같은 서비스가 둘이면, 유예가 지났을 때 남은 서비스를 알리는 기록에서 빠질 수 있다.
