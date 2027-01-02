@@ -374,3 +374,18 @@ async fn an_ignored_task_error_that_panics_does_not_end_the_host() {
     assert_eq!(log.lines()[2..], ["stop boom", "stop a"]);
     assert_eq!(began.elapsed().as_secs(), 5);
 }
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_run_while_it_stops_does_not_let_an_error_panic_out() {
+    for bug in [Bug::TaskBadError, Bug::StartBadError] {
+        let log = Log::default();
+        let services = [("slow", Bug::StopDeadline, None), ("boom", bug, None)];
+        let run =
+            host(&log, &services, ServiceOptions::default()).run_until(std::future::pending());
+
+        let result = tokio::time::timeout(Duration::from_secs(1), run).await;
+
+        assert!(result.is_err(), "it was still stopping");
+        assert!(log.lines().contains(&"stop slow".to_owned()));
+    }
+}
