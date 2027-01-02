@@ -2,24 +2,12 @@
 //!
 //! 기록을 보려고 전역 구독자를 켜므로 따로 된 시험 바이너리에 둔다.
 
+mod common;
+
 use std::fmt;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 
+use common::{Captured, empty_root};
 use host::{BoxError, BoxFuture, Host, HostedService, StartContext, StopContext};
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// 원인이 있는 오류.
 #[derive(Debug)]
@@ -74,10 +62,8 @@ impl HostedService for BadStart {
 #[tokio::test]
 async fn failed_starts_and_stops_are_logged_with_their_causes() {
     let captured = Captured::default();
-    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("host-failure-logging");
-    std::fs::create_dir_all(&root).expect("test dir");
     let host = Host::builder("failure-logging")
-        .content_root(root)
+        .content_root(empty_root("failure-logging"))
         .env_vars(Vec::<(String, String)>::new())
         .log_writer({
             let captured = captured.clone();
@@ -93,10 +79,13 @@ async fn failed_starts_and_stops_are_logged_with_their_causes() {
     let result = host.run_until(std::future::pending()).await;
 
     assert!(result.is_err(), "{result:?}");
-    let text = String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf-8");
+    let text = captured.text();
     for line in [
         "cannot open store: access denied",
         "cannot close store: disk full",
+        // 시작하지 못해도 멈춤의 처음과 끝을 남긴다.
+        "application stopping",
+        "application stopped",
     ] {
         assert!(text.contains(line), "missing {line:?} in: {text}");
     }

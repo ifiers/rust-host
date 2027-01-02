@@ -2,40 +2,24 @@
 //!
 //! 전역 구독자는 프로세스에 한 번만 켜지므로 이 시험은 따로 된 시험 바이너리에 둔다.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+mod common;
 
+use common::{Captured, empty_root};
 use host::Host;
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 #[test]
 fn host_logs_go_to_the_writer_the_app_gives() {
     let captured = Captured::default();
     let writer = captured.clone();
-    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("host-log-writer");
-    std::fs::create_dir_all(&root).expect("test dir");
 
     Host::builder("log-writer")
-        .content_root(root)
+        .content_root(empty_root("log-writer"))
         .env_vars(Vec::<(String, String)>::new())
         .log_writer(move || writer.clone())
         .build()
         .expect("host builds");
 
-    let text = String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf-8");
+    let text = captured.text();
     assert!(text.contains("host built"), "got: {text:?}");
     assert!(
         !text.contains('\u{1b}'),

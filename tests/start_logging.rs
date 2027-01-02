@@ -1,31 +1,19 @@
-//! 시작 단계의 기록: 마지막 서비스가 `start`에서 멈추기로 하면 "application started"를 남기지 않는다.
+//! 시작 단계의 기록: 서비스가 `start`에서 멈추기로 하면 "application started"도, 시작하지 않은 뒤
+//! 서비스의 "starting"도 남기지 않는다.
 //!
 //! 기록을 보려고 전역 구독자를 켜므로 따로 된 시험 바이너리에 둔다.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+mod common;
 
+use common::{Captured, empty_root};
 use host::{BoxError, BoxFuture, Host, HostedService, StartContext, StopContext};
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("lock").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// 시작하면서 앱을 멈추기로 한다(예: 마이그레이션만 하고 끝내는 실행).
-struct MigrateOnly;
+struct MigrateOnly(&'static str);
 
 impl HostedService for MigrateOnly {
     fn name(&self) -> &str {
-        "migrate"
+        self.0
     }
 
     fn start<'a>(&'a mut self, cx: &'a StartContext) -> BoxFuture<'a, Result<(), BoxError>> {
@@ -38,20 +26,20 @@ impl HostedService for MigrateOnly {
     }
 }
 
-#[tokio::test]
-async fn a_stop_asked_by_the_last_start_does_not_claim_the_application_started() {
-    let captured = Captured::default();
-    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("host-start-logging");
-    std::fs::create_dir_all(&root).expect("test dir");
+/// 서비스들을 등록해 돌린다. 모두 `MigrateOnly`라 첫 서비스가 시작하며 멈춘다.
+async fn run(names: &'static [&'static str], captured: &Captured) {
     let host = Host::builder("start-logging")
-        .content_root(root)
+        .content_root(empty_root("start-logging"))
         .env_vars(Vec::<(String, String)>::new())
+        .args(["--logging.level=debug"])
         .log_writer({
             let captured = captured.clone();
             move || captured.clone()
         })
-        .configure_services(|_, services| {
-            services.add(MigrateOnly);
+        .configure_services(move |_, services| {
+            for name in names {
+                services.add(MigrateOnly(name));
+            }
             Ok(())
         })
         .build()
@@ -62,7 +50,22 @@ async fn a_stop_asked_by_the_last_start_does_not_claim_the_application_started()
 
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(lifetime.exit_code(), 64);
-    let text = String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf-8");
-    assert!(text.contains("stop requested"), "got: {text:?}");
-    assert!(!text.contains("application started"), "got: {text:?}");
+}
+
+#[tokio::test]
+async fn a_stop_asked_by_a_start_does_not_claim_later_steps_happened() {
+    // 구독자는 첫 호스트가 한 번 켜고, 두 번째도 거기에 기록한다.
+    let captured = Captured::default();
+
+    run(&["last"], &captured).await;
+    run(&["first", "never-started"], &captured).await;
+
+    let text = captured.text();
+    assert_eq!(text.matches("stop requested").count(), 2, "got: {text}");
+    assert!(!text.contains("application started"), "got: {text}");
+    assert!(text.contains("starting service=first"), "got: {text}");
+    assert!(
+        !text.contains("starting service=never-started"),
+        "got: {text}"
+    );
 }
