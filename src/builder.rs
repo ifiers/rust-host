@@ -91,16 +91,19 @@ impl HostContext {
             section: T::SECTION,
             reason,
         };
-        let sections = match &self.config.cache.kind {
-            ValueKind::Table(sections) => Some(sections),
-            _ => None,
-        };
-        if let Some(name) = sections
-            .into_iter()
-            .flat_map(|s| s.keys())
-            .find(|name| name.as_str() != T::SECTION && name.eq_ignore_ascii_case(T::SECTION))
-        {
-            return Err(bad(format!("section is spelled {name:?}")));
+        // `SECTION`은 경로(`app.db`)일 수 있으므로 단계마다 본다.
+        let mut place = Some(&self.config.cache);
+        for part in T::SECTION.split('.') {
+            let Some(ValueKind::Table(sections)) = place.map(|value| &value.kind) else {
+                break;
+            };
+            if let Some(name) = sections
+                .keys()
+                .find(|name| name.as_str() != part && name.eq_ignore_ascii_case(part))
+            {
+                return Err(bad(format!("section is spelled {name:?}")));
+            }
+            place = sections.get(part);
         }
         let value: T = match self.config.get::<T>(T::SECTION) {
             Ok(value) => value,
@@ -123,7 +126,13 @@ impl HostContext {
 type Configure = Box<dyn FnOnce(&HostContext, &mut Services) -> Result<(), HostError>>;
 
 /// writer와 함께 호스트가 쥘 것(예: `non_blocking`의 `WorkerGuard`).
-pub(crate) type LogGuard = Box<dyn std::any::Any + Send>;
+pub(crate) struct LogGuard(Option<Box<dyn std::any::Any + Send>>);
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        crate::quietly(|| drop(self.0.take()));
+    }
+}
 
 type MakeLogWriter =
     Box<dyn FnOnce(&HostContext) -> Result<(BoxMakeWriter, Option<LogGuard>), HostError>>;
@@ -352,7 +361,7 @@ impl HostBuilder {
             make(cx).map(|(writer, guard)| {
                 (
                     BoxMakeWriter::new(writer),
-                    Some(Box::new(guard) as LogGuard),
+                    Some(LogGuard(Some(Box::new(guard)))),
                 )
             })
         }));

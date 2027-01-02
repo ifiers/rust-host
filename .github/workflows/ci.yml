@@ -20,6 +20,8 @@ jobs:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -32,8 +34,12 @@ jobs:
       - name: toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # Windows는 스크립트가 지켜야 하는 Windows PowerShell 5.1로 돌린다.
       - name: check
+        if: runner.os != 'Windows'
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/check.ps1 -Tag $env:RELEASE_TAG
+      - name: check (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
         run: ./scripts/check.ps1 -Tag $env:RELEASE_TAG

@@ -1225,6 +1225,44 @@ fn a_key_that_is_not_a_path_refuses_to_start() {
     }
 }
 
+/// 섹션 안의 섹션을 읽는 옵션.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Database {
+    url: String,
+}
+
+impl Options for Database {
+    const SECTION: &'static str = "app.db";
+}
+
+#[test]
+fn a_nested_section_spelled_in_another_case_refuses_to_start() {
+    let read = |json: &str| {
+        let root = empty_root("nested-section");
+        std::fs::write(root.join("appsettings.json"), json).unwrap();
+        let url = Arc::new(Mutex::new(String::new()));
+        let seen = url.clone();
+        builder("nested-section-builder")
+            .content_root(root)
+            .configure_services(move |cx, _| {
+                *seen.lock().unwrap() = cx.options::<Database>()?.url;
+                Ok(())
+            })
+            .build()
+            .map(|_| url.lock().unwrap().clone())
+    };
+
+    assert_eq!(read(r#"{ "app": { "db": { "url": "x" } } }"#).unwrap(), "x");
+    for json in [
+        r#"{ "App": { "db": { "url": "x" } } }"#,
+        r#"{ "app": { "DB": { "url": "x" } } }"#,
+    ] {
+        let error = read(json).expect_err(json);
+        assert!(matches!(&error, HostError::Options { .. }), "{error}");
+    }
+}
+
 #[test]
 fn a_blank_environment_name_refuses_to_start() {
     for name in ["", " ", "Development "] {

@@ -14,7 +14,7 @@ use crate::service::{
     Contained, Entry, Failure, OnFailure, Running, RunningTask, Services, StartContext,
     StopContext, contain,
 };
-use crate::{BoxError, HostError, quietly};
+use crate::{BoxError, HostError};
 
 /// 앱을 멈추게 할 손잡이(.NET `IHostApplicationLifetime.StopApplication`과 `Environment.ExitCode`).
 ///
@@ -274,7 +274,7 @@ impl Host {
         let failed_late = failed_late.filter(|_| self.lifetime.exit_code() == 0);
         log!(info, "application stopped");
         // 마지막 기록까지 내보낸 뒤 guard를 버린다(막히지 않는 writer가 남은 줄을 쓴다).
-        quietly(|| drop(self.log_guard.take()));
+        drop(self.log_guard.take());
 
         // 서비스의 오류는 돌려줄 때 꺼낸다. 미리 꺼내면, 멈추는 중에 이 미래값이 버려질 때 오류의
         // `Drop`에서 난 panic이 밖으로 나간다.
