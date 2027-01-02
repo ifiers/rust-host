@@ -76,7 +76,7 @@ fn a_word_that_is_not_a_level_refuses_to_start_and_says_how_to_write_it() {
         assert_eq!(error.exit_code(), 2, "{level:?}");
         let text = error.to_string();
         assert!(text.contains(&format!("{word:?}")), "{level:?}: {text}");
-        assert!(text.contains("my_app=trace"), "{level:?}: {text}");
+        assert!(text.contains("info,my_app=trace"), "{level:?}: {text}");
     }
 }
 

@@ -1304,6 +1304,49 @@ fn a_key_set_as_both_a_value_and_a_section_refuses_to_start() {
         .expect("no overlap within a layer");
 }
 
+#[test]
+fn a_key_written_twice_in_one_object_refuses_to_start() {
+    for (json, key) in [
+        (
+            r#"{ "host": { "shutdown_timeout_secs": 60 }, "host": {} }"#,
+            "host",
+        ),
+        (r#"{ "a": [{ "b": { "c": 1, "c": 1 } }] }"#, "c"),
+        (r#"{ "a": 1, "\u0061": 2 }"#, "a"),
+    ] {
+        let error = build_with_file("key-twice", json).err().expect(json);
+        assert_eq!(error.exit_code(), 2, "{json}");
+        let text = error.to_string();
+        assert!(text.contains("appsettings.json"), "{text}");
+        assert!(
+            text.contains(&format!("{key:?} is written twice")),
+            "{text}"
+        );
+    }
+    build_with_file(
+        "key-once",
+        r#"{ "a": { "b": [1, -1, 1.5, true, null, "x"] }, "c": { "b": {} } }"#,
+    )
+    .expect("the same name in different objects is fine");
+    build_with_file("bom", "\u{feff}{ \"a\": 1 }").expect("a byte order mark is fine");
+}
+
+#[test]
+fn an_environment_name_where_it_is_not_read_refuses_to_start() {
+    let from_default = builder("env-default").default_value("Environment", "Development");
+    for result in [
+        build_with_file("env-in-file", r#"{ "environment": "Development" }"#),
+        build_with_file("env-in-file-case", r#"{ "Environment": "Development" }"#),
+        from_default.build(),
+    ] {
+        let error = result.err().expect("must refuse");
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("APP_ENVIRONMENT"), "{error}");
+    }
+    // 앱이 같은 이름의 섹션을 두는 것은 된다.
+    build_with_file("env-section", r#"{ "environment": { "city": "Seoul" } }"#).expect("a section");
+}
+
 type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
 
 /// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.
