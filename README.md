@@ -156,6 +156,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이 아니다. 대소문자만 다른 이름의 파일만 있다(Linux의 `appsettings.production.json`). 또는 `.content_root(폴더)`로 준 폴더가 없다.
 - 파일의 한 객체에 같은 키를 두 번 적었다.
 - 환경 변수 `APP__..`의 나머지를 키로 읽을 수 없다(`APP__TICK__INTERVAL_MS__`). 또는 두 환경 변수가 같은 키를 뜻한다(`APP__A__B`와 `APP__A.B`).
+- 키의 배열 자리를 `[0]`처럼 적지 않았다(`[00]`, `[-1]`).
 - 한 파일 안에서, 환경 변수끼리, 또는 명령줄끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`).
 
 기록은 표준 출력으로 나간다. 터미널이면 색을 쓰고, 환경 변수 `NO_COLOR`가 있으면 쓰지 않는다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다. 쓰지 못한 기록(닫힌 파이프, 꽉 찬 디스크)은 알림 없이 버리고 앱은 계속 돈다.
@@ -173,7 +174,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 
 - 서비스의 `stop`이 `Err`를 돌려주거나 panic한 것, 유예 안에 끝나지 않은 것은 `warn`으로만 남고 종료 코드를 바꾸지 않는다.
 - 등록·시작·띄운 일의 실패는 `HostError`의 글에 원인이 나오지 않는다. 위의 예처럼 `source` 사슬까지 찍는다.
-- 종료 신호로 멈추는 동안 신호가 또 오면(두 번째 Ctrl+C 등) Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. `stop_with`나 실패로 멈추는 동안 온 신호는 어디서나 무시하고 유예 안에서 마저 멈춘다. Unix에서 바로 끝내려면 SIGKILL을 보낸다.
+- 종료 신호로 멈추는 동안 신호가 또 오면(두 번째 Ctrl+C 등) Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. `stop_with`나 실패로 멈추는 동안 온 신호는 어디서나 무시하고 유예 안에서 마저 멈춘다. 단 Windows의 창 닫기·로그오프·시스템 종료는 무시해도 OS가 몇 초 뒤 프로세스를 끝낸다. Unix에서 바로 끝내려면 SIGKILL을 보낸다.
 - `run`이 돌아온 뒤에도 tokio 런타임은 `spawn_blocking`으로 띄운 일(`tokio::io::stdin()`의 읽기 포함)이 끝나기를 기다린다. 그런 일이 있는 앱은 런타임을 직접 만들고(`enable_all()`이 필요하다) `Runtime::shutdown_timeout`으로 끝낸다.
 
 이 버전에서 알려진 문제는 [CHANGELOG](CHANGELOG.md)에 있다.

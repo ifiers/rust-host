@@ -248,11 +248,12 @@ impl Host {
             {
                 Ending::Stop
             }
+            // 신호와 멈춤 요청이 함께 와도 같다. 기록하는 까닭이 종료 코드를 정한 쪽이게 한다.
+            Ending::Shutdown if !self.lifetime.settle("shutdown signal", 0) => Ending::Stop,
             ending => ending,
         };
         let failed = match ending {
             Ending::Shutdown => {
-                self.lifetime.settle("shutdown signal", 0);
                 log!(info, "shutdown signal received");
                 None
             }

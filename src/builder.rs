@@ -541,13 +541,28 @@ fn parse_args(args: &[String]) -> Result<Vec<(String, String)>, HostError> {
     Ok(out)
 }
 
+/// 한 계층의 키를 본다. 배열 자리는 `[0]`처럼 숫자만 적는다. `config`가 받는 `[00]`, `[-1]`, `[ 0 ]`까지
+/// 받으면 한 자리의 철자가 여럿이라, 같은 자리를 두 번 적은 것을 알아채지 못한다.
+///
 /// 한 계층에서 같은 자리를 값(`a`), 섹션(`a.b`), 배열(`a[0]`) 가운데 둘 이상으로 적으면 거부한다.
 /// `config`가 키를 해시 순서로 쌓아, 두면 어느 쪽이 남을지 실행마다 달라진다.
-fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
+fn check_keys(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     let keys: BTreeSet<String> = keys.collect();
     // 자리 → (바로 뒤에 오는 글자, 그렇게 적은 키). 값이면 뒤에 오는 글자가 없다.
     let mut uses: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
     for key in &keys {
+        for index in key
+            .split('[')
+            .skip(1)
+            .filter_map(|rest| rest.split(']').next())
+        {
+            let number = index.trim().parse::<isize>();
+            if number.is_ok_and(|number| number < 0 || number.to_string() != index) {
+                return Err(HostError::Config(format!(
+                    "`{key}`: write an array index as a plain number, like `[0]`"
+                )));
+            }
+        }
         let parents = key.match_indices(['.', '[']);
         let places = parents.map(|(at, next)| (&key[..at], Some(next)));
         for (place, next) in places.chain([(key.as_str(), None)]) {
@@ -562,8 +577,7 @@ fn reject_overlap(keys: impl Iterator<Item = String>) -> Result<(), HostError> {
     Ok(())
 }
 
-/// 이미 읽어 검사한 설정. 파일 하나이거나 키 하나다. 환경 변수와 명령줄은 키마다 하나씩 쌓아, 같은
-/// 자리를 다르게 적은 키(`a[0]`과 `a[00]`)가 있어도 쌓는 차례가 해시 순서를 따르지 않게 한다.
+/// 이미 읽어 검사한 설정. 파일 하나이거나 키 하나다(되풀이한 키는 뒤에 쌓은 것이 이긴다).
 #[derive(Clone, Debug)]
 struct Layer(Map<String, Value>);
 
@@ -664,7 +678,7 @@ fn layered_config(
     {
         return Err(environment_ignored("default values"));
     }
-    reject_overlap(defaults.iter().map(|(key, _)| key.clone()))?;
+    check_keys(defaults.iter().map(|(key, _)| key.clone()))?;
     // 키 → (이름, 값).
     let mut from_env = BTreeMap::new();
     for (name, value) in BTreeMap::from_iter(env_vars) {
@@ -679,10 +693,10 @@ fn layered_config(
             )));
         }
     }
-    reject_overlap(from_env.keys().cloned())?;
+    check_keys(from_env.keys().cloned())?;
     // 환경 이름은 설정에 넣지 않으므로 섹션 `environment`와 겹치지 않는다.
     let settings = cli.iter().filter(|(key, _)| key != "environment");
-    reject_overlap(settings.map(|(key, _)| key.clone()))?;
+    check_keys(settings.map(|(key, _)| key.clone()))?;
     let file = |name: String| {
         let path = root.join(&name);
         // `required(false)`는 읽지 못하는 파일(권한, 잠금)도 없는 것으로 친다. 정말 없을 때만 건너뛴다.
@@ -708,7 +722,7 @@ fn layered_config(
                     return Err(environment_ignored(&place));
                 }
                 // `config`는 파일의 맨 위 키도 경로(`a.b`)로 읽는다.
-                reject_overlap(top.keys().cloned())?;
+                check_keys(top.keys().cloned())?;
                 Ok(Some(Layer(top)))
             }
             // 대상이 없는 링크도 `NotFound`다. 링크가 있으면 파일을 둔 것으로 본다.

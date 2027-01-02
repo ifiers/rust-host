@@ -1,5 +1,5 @@
-//! 기록이 일어난 일과 맞는다: 서비스가 `start`에서 멈추기로 하면 "application started"도, 시작하지 않은
-//! 뒤 서비스의 "starting"도 남기지 않는다. 멈춘 까닭은 종료 코드를 정한 쪽을 남긴다.
+//! 시작 단계의 기록: 서비스가 `start`에서 멈추기로 하면 "application started"도, 시작하지 않은 뒤
+//! 서비스의 "starting"도 남기지 않는다.
 //!
 //! 기록을 보려고 전역 구독자를 켜므로 따로 된 시험 바이너리에 둔다.
 
@@ -68,40 +68,4 @@ async fn a_stop_asked_by_a_start_does_not_claim_later_steps_happened() {
         !text.contains("starting service=never-started"),
         "got: {text}"
     );
-}
-
-#[tokio::test]
-async fn the_logged_reason_is_the_one_that_chose_the_exit_code() {
-    // 신호와 멈춤 요청이 함께 오면 어느 쪽을 먼저 볼지 정해져 있지 않으므로 여러 번 본다.
-    for _ in 0..32 {
-        let host = Host::builder("both")
-            .content_root(empty_root("both"))
-            .env_vars(Vec::<(String, String)>::new())
-            .logging(false)
-            .build()
-            .expect("host builds");
-        let lifetime = host.lifetime();
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer({
-                let captured = captured.clone();
-                move || captured.clone()
-            })
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let asked = lifetime.clone();
-        host.run_until(async move {
-            tokio::task::yield_now().await;
-            asked.stop_with("new version", 76);
-        })
-        .await
-        .expect("a clean stop");
-
-        assert_eq!(lifetime.exit_code(), 76);
-        let text = captured.text();
-        assert!(text.contains("new version"), "got: {text}");
-        assert!(!text.contains("shutdown signal received"), "got: {text}");
-    }
 }

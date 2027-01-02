@@ -15,6 +15,7 @@
 
 - 표준 출력이 막히면(읽지 않는 파이프) 기록을 남기는 스레드도 막혀, 종료 유예가 지나도 끝나지 않을 수 있다. 막히지 않는 writer를 `log_writer_with_guard`로 주면 피할 수 있다.
 - 프로세스가 앞서 `tracing::subscriber::with_default`를 쓴 적이 있으면, 전역 구독자가 없어도 `log_writer*`로 준 writer를 쓰지 않고 표준 출력에 기록한다.
+- Windows의 옛 콘솔 창(Windows Terminal이 아닌 것)에서는 색 코드가 글자로 보일 수 있다. 환경 변수 `NO_COLOR`를 두면 색을 쓰지 않는다.
 - 종료 신호는 `run`이 돌기 시작할 때부터 듣는다. 그 전(`build`)에 온 신호는 정상 종료를 거치지 않는다.
 - `panic = "abort"`로 빌드하면 서비스의 panic을 잡을 수 없다. 나머지 서비스를 멈추지 못하고 프로세스가 바로 끝난다.
 - 앱 옵션의 정수 필드에 `true`·`on`·`yes`를 적으면 1, `false`·`off`·`no`를 적으면 0이 되고, 파일에 적은 소수는 반올림된다(`config` 크레이트의 변환). 호스트의 `host.shutdown_timeout_secs`는 거부한다. 앱 옵션은 `validate`에서 범위를 본다.
