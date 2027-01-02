@@ -81,8 +81,8 @@ fn a_word_that_is_not_a_level_refuses_to_start_and_says_how_to_write_it() {
 }
 
 #[test]
-fn an_empty_level_refuses_to_start() {
-    for level in ["", ",", "   "] {
+fn an_empty_level_or_a_space_after_a_comma_refuses_to_start() {
+    for level in ["", ",", "   ", "info, my_app=debug"] {
         let error = build(level).err().unwrap_or_else(|| panic!("{level:?}"));
         assert_eq!(error.exit_code(), 2, "{level:?}");
     }

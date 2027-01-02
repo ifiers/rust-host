@@ -83,6 +83,9 @@ async fn failed_starts_and_stops_are_logged_with_their_causes() {
     for line in [
         "cannot open store: access denied",
         "cannot close store: disk full",
+        // 시작하지 못해도 멈춤의 처음과 끝을 남긴다.
+        "application stopping",
+        "application stopped",
     ] {
         assert!(text.contains(line), "missing {line:?} in: {text}");
     }

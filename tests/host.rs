@@ -877,6 +877,45 @@ fn a_settings_file_that_cannot_be_read_refuses_to_start() {
     }
 }
 
+#[test]
+fn a_content_root_that_does_not_exist_refuses_to_start() {
+    let missing = empty_root("no-root").join("typo");
+
+    let error = builder("no-root")
+        .content_root(missing)
+        .build()
+        .err()
+        .expect("the folder is missing");
+
+    assert!(
+        matches!(&error, HostError::Config(why) if why.contains("typo")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_key_set_as_both_a_value_and_a_section_refuses_to_start() {
+    // 한 계층 안에서는 어느 쪽이 남을지 해시 순서에 달려, 실행마다 시작하거나 거부하게 된다.
+    let from_args = builder("overlap-args").args(["--a=1", "--a.b=2"]);
+    let from_env = builder("overlap-env").env_vars([("APP__A", "1"), ("APP__A__B__C", "2")]);
+    let from_defaults = builder("overlap-defaults")
+        .default_value("a.b", "1")
+        .default_value("a", "2");
+    for builder in [from_args, from_env, from_defaults] {
+        let error = builder.build().err().expect("the keys overlap");
+        assert!(
+            matches!(&error, HostError::Config(why) if why.contains("`a`") && why.contains("`a.b")),
+            "{error}"
+        );
+    }
+    // 이름이 겹쳐 보일 뿐인 키와, 계층이 다른 것은 받는다.
+    builder("overlap-none")
+        .args(["--a=1", "--ab.c=2"])
+        .env_vars([("APP__A__B", "3")])
+        .build()
+        .expect("no overlap within a layer");
+}
+
 type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
 
 /// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.
@@ -924,6 +963,35 @@ impl HostedService for Custom {
         self.log.push(format!("stop {}", self.name));
         Box::pin(async { Ok(()) })
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_shutdown_signal_is_listened_to_before_the_first_start() {
+    // `shutdown_signal`은 처음 poll될 때 처리기를 단다. 곧 끝나는 `start`만 있으면 한 번도 듣지 않은 채
+    // 멈춤에 들어가, 그 사이 온 신호가 정리를 자른다.
+    let log = Log::default();
+    let (l, listening) = (log.clone(), log.clone());
+    let host = builder("listen-first")
+        .configure_services(move |_, services| {
+            let mut broken = Probe::new("b", &l);
+            broken.fail_start = true;
+            services.add(Probe::new("a", &l)).add(broken);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    host.run_until(async move {
+        listening.push("listening");
+        std::future::pending().await
+    })
+    .await
+    .expect_err("start fails");
+
+    assert_eq!(
+        log.lines(),
+        ["listening", "start a", "start b failed", "stop a"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
