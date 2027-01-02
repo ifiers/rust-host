@@ -947,6 +947,49 @@ fn well_known_environment_names_are_spelled_like_their_files() {
 }
 
 #[test]
+fn registration_sees_the_environment_and_single_settings() {
+    let root = empty_root("context");
+    std::fs::write(
+        root.join("appsettings.json"),
+        r#"{ "sample": { "name": "file", "port": 10, "list": ["a"] } }"#,
+    )
+    .unwrap();
+    for (name, development, production) in [
+        ("development", true, false),
+        ("Production", false, true),
+        ("qa", false, false),
+    ] {
+        builder("context")
+            .content_root(root.clone())
+            .args([format!("--environment={name}")])
+            .configure_services(move |cx, _| {
+                assert_eq!(cx.environment().is_development(), development, "{name}");
+                assert_eq!(cx.environment().is_production(), production, "{name}");
+                assert_eq!(cx.get_string("sample.name").as_deref(), Some("file"));
+                assert_eq!(cx.get_string("sample.port").as_deref(), Some("10"));
+                for key in ["sample", "sample.list", "sample.none", "sample..name", ""] {
+                    assert_eq!(cx.get_string(key), None, "{key:?}");
+                }
+                Ok(())
+            })
+            .build()
+            .unwrap();
+    }
+}
+
+/// Windows에서는 링크를 만드는 데 권한이 필요해 Unix에서만 본다.
+#[cfg(unix)]
+#[test]
+fn a_settings_file_that_is_a_broken_link_refuses_to_start() {
+    let root = empty_root("broken-link");
+    std::os::unix::fs::symlink(root.join("missing.json"), root.join("appsettings.json")).unwrap();
+    let error = builder("broken-link").content_root(root).build().err();
+    let error = error.expect("must refuse");
+    assert_eq!(error.exit_code(), 2);
+    assert!(error.to_string().contains("appsettings.json"), "{error}");
+}
+
+#[test]
 fn layers_apply_in_order_default_file_environment_file_env_vars_command_line() {
     let root = empty_root("layers");
     std::fs::write(
