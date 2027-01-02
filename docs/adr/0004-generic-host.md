@@ -43,7 +43,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    - 모두 시작하면 `application started`를 남긴다.
    - 종료 신호, `StopHost` 정책 서비스의 실패, `lifetime.stop_application()`·`lifetime.stop_with(까닭, 종료 코드)` 가운데 하나를 기다린다. 앱이 정한 종료 코드는 `run`이 `Ok`로 돌아온 뒤 `lifetime.exit_code()`로 읽어 실행 파일이 그대로 끝낸다(.NET `Environment.ExitCode`). 멈춤은 처음 정한 까닭이 이긴다: 종료 신호나 시작 실패, 서비스 실패로 멈추기 시작한 뒤의 `stop_with`는 코드를 바꾸지 않는다. 실행 파일이 1·2를 쓰므로 앱의 코드는 64 이상으로 고른다.
    - 멈춤을 시작한다. 모든 `stopping` 토큰을 취소하고, 역순으로 `stop`을 `await`하고, `TaskTracker`를 닫고 기다린다. 이 전체에 유예(`host.shutdown_timeout_secs`, 기본 10초) 상한이 있다. 넘으면 `deadline`을 취소해 서비스에 서두르라고 알리고 1초(`HURRY`) 더 기다린 뒤, 그래도 남은 서비스 이름을 `warn`으로 남기고 돌아온다. 유예가 다 되자마자 멈춤 미래값을 버리면 서비스가 `deadline`을 볼 틈이 없어 이 1초를 둔다(시험 `shutdown_gives_up_after_the_grace_and_tells_the_service`).
-   - 종료 신호: Ctrl+C. Unix는 SIGTERM도. Windows는 콘솔 닫기·로그오프·시스템 종료와 Ctrl+Break도. Windows가 콘솔 닫기 뒤 프로세스를 끝내기 전 주는 시간은 몇 초뿐이라, 유예가 그보다 길어도 그 안에서 잘린다. 멈추는 동안 또 온 신호는 듣지 않는다: Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다.
+   - 종료 신호: Ctrl+C. Unix는 SIGTERM도. Windows는 콘솔 닫기·로그오프·시스템 종료와 Ctrl+Break도. Windows가 콘솔 닫기 뒤 프로세스를 끝내기 전 주는 시간은 몇 초뿐이라, 유예가 그보다 길어도 그 안에서 잘린다. 종료 신호로 멈추는 동안 또 온 신호는 듣지 않는다: Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. 그 밖의 까닭으로 멈추는 동안 온 신호는 어디서나 무시한다.
    - 시험용 `run_until(미래값)`은 신호 대신 받은 미래값으로 멈춘다. 끝나기 전에 버려지면 `stop`을 부르지 못하므로 `stopping` 토큰만 취소한다.
    - 실패 정책은 서비스마다 `OnFailure::StopHost`(기본, .NET 6 이후 기본과 같음) 또는 `Ignore`다. 실패로 멈추면 `run`은 `Err`, 실행 파일은 종료 코드 1이다. 멈추는 동안 `StopHost` 서비스가 띄운 일이 실패해도(마지막 비우기 등) 같다. 단 앱이 `stop_with`로 0이 아닌 코드를 정해 멈추는 중이면 실패는 기록만 하고 그 코드로 끝난다. 띄운 일이 `Ok`로 끝나는 것은 실패가 아니라서 호스트는 계속 돈다(.NET과 같음). 일이 끝나면 앱을 멈춰야 하는 서비스는 `cx.lifetime().stop_with(..)`를 부른다.
 4. **설정**: `config` 크레이트로 계층을 쌓는다. 뒤에 쌓은 것이 앞을 이긴다.

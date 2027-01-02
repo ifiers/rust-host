@@ -764,6 +764,38 @@ fn invalid_options_refuse_to_start_with_exit_code_2() {
     ));
 }
 
+/// 필드가 빠진 것과 섹션이 없는 것을 가르는지 본다.
+#[derive(Debug, Deserialize)]
+struct Nested {
+    #[serde(default)]
+    _port: u16,
+    _tls: Option<Tls>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tls {
+    _cert: String,
+    _key: String,
+}
+
+impl Options for Nested {
+    const SECTION: &'static str = "nested";
+}
+
+#[test]
+fn a_missing_field_is_an_error_even_inside_an_optional_group() {
+    // 필드 하나가 빠졌다고 섹션이 없는 것처럼 다루면, 적은 값이 모두 조용히 기본값이 된다.
+    let error = builder("missing-field")
+        .args(["--nested._port=7", "--nested._tls._cert=a.pem"])
+        .configure_services(|cx, _| cx.options::<Nested>().map(|_| ()))
+        .build()
+        .err()
+        .expect("the key is missing");
+
+    assert_eq!(error.exit_code(), 2);
+    assert!(error.to_string().contains("_key"), "{error}");
+}
+
 type StartFn = Box<dyn FnMut(&StartContext) -> BoxFuture<'static, Result<(), BoxError>> + Send>;
 
 /// `start`를 시험마다 정하는 서비스. 시작에 들어갈 때와 멈출 때를 적는다.

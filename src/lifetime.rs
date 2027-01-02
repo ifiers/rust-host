@@ -50,7 +50,10 @@ impl Lifetime {
         });
     }
 
-    /// 앱이 정한 종료 코드. 앱이 요청하지 않고 멈췄으면 종료 신호는 0, 실패는 1.
+    /// 앱이 정한 종료 코드. 앱이 요청하지 않고 멈췄으면(종료 신호) 0.
+    ///
+    /// `run`이 `Ok`일 때만 쓴다. `Err`면 [`HostError::exit_code`]로 끝낸다(멈추기 시작한 뒤에 난 실패는
+    /// 이 값을 바꾸지 않는다).
     pub fn exit_code(&self) -> u8 {
         self.request.get().map_or(0, |request| request.exit_code)
     }
