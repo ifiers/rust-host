@@ -1163,6 +1163,28 @@ fn a_section_spelled_in_another_case_refuses_to_start() {
 }
 
 #[test]
+fn the_host_sections_refuse_keys_they_do_not_know() {
+    // `builder`는 `.logging(false)`다. 구독자를 켜지 않아도 섹션의 키는 본다.
+    for json in [
+        r#"{ "host": { "name": "app" } }"#,
+        r#"{ "logging": { "file": "app.log" } }"#,
+    ] {
+        let error = build_with_file("host-keys", json).err().expect(json);
+        assert!(matches!(&error, HostError::Options { .. }), "{error}");
+    }
+}
+
+#[test]
+fn a_key_that_is_not_a_path_refuses_to_start() {
+    let from_args = builder("bad-key").args(["--a.=1"]).build();
+    let from_defaults = builder("bad-key").default_value("a.", "1").build();
+    for result in [from_args, from_defaults] {
+        let error = result.err().expect("the key cannot be read");
+        assert!(matches!(&error, HostError::Config(_)), "{error}");
+    }
+}
+
+#[test]
 fn a_blank_environment_name_refuses_to_start() {
     for name in ["", " ", "Development "] {
         let from_args = read_sample(

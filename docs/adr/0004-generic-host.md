@@ -53,12 +53,12 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    .default_value(..) → <content_root>/appsettings.json → appsettings.<환경>.json → 환경 변수 APP__섹션__키 → 명령줄 --섹션.키=값
    ```
 
-   - 파일은 없어도 된다. 있는데 읽지 못하거나(대상이 없는 링크 포함) UTF-8이 아니거나, 한 객체에 같은 키가 두 번 있거나, 대소문자만 다른 이름의 파일만 있거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
+   - 파일은 없어도 된다. 있는데 읽지 못하거나(대상이 없는 링크 포함) UTF-8이나 JSON이 아니거나, 한 객체에 같은 키가 두 번 있거나, 대소문자만 다른 이름의 파일만 있거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
    - 키는 소문자 snake_case이고, 환경 변수·명령줄 키는 소문자로 바꿔 맞춘다. 파일의 섹션 이름이 대소문자만 다르면 무시하지 않고 시작을 거부한다. 한 계층에서 `a`와 `a.b`, `a[0]` 가운데 둘 이상을 함께 적은 것도 거부한다(`config`가 해시 순서로 쌓아 실행마다 달라진다). 같은 키를 뜻하는 환경 변수 둘(`APP__A__B`와 `APP__A.B`)와 `[0]`처럼 적지 않은 배열 자리(`[00]`, `[-1]`)도 거부한다.
    - 환경 이름은 `--environment=`나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다. 비었거나 앞뒤에 공백이 있으면, 또는 읽지 않는 곳(`APP__ENVIRONMENT`, 파일이나 기본값의 키 `environment`)에 적으면 시작을 거부한다. 환경 변수 이름(`APP_ENVIRONMENT`, `APP__섹션__키`)은 대소문자를 가리지 않고, 대소문자만 다른 이름이 둘 다 있으면(Linux) 대문자 쪽이 이긴다. `APP__섹션__키`의 이름이나 값, `APP_ENVIRONMENT`의 값이 유니코드가 아니거나 나머지를 키로 읽을 수 없으면(`APP__A__`) 이름을 어느 철자로 적었든 시작을 거부한다(다른 환경 변수는 보지 않는다). `development`처럼 잘 알려진 이름(`Development`·`Staging`·`Production`)은 대소문자와 상관없이 파일 이름 철자로 맞춘다(대소문자를 가리는 파일 시스템에서 `appsettings.Development.json`을 놓치지 않게).
    - 옵션은 `trait Options: DeserializeOwned { const SECTION; fn validate(&self) -> Result<(), String> }`다. `cx.options::<T>()`가 묶고 검증한다.
    - 비밀값은 설정 파일에 두지 않고 환경 변수로 준다(파일은 저장소에 들어간다).
-5. **로깅**: 섹션 `logging`(`level`, `EnvFilter` 지시문, 기본 `info`)으로 `tracing-subscriber`의 fmt 구독자를 켠다. 레벨이 없는 낱말(`warning`)과 빈 값은 거부한다. `EnvFilter`는 이를 대상 이름으로 보아 `ERROR`까지 꺼진 채 시작하게 하기 때문이다. 터미널일 때만 색을 쓰고 `NO_COLOR`를 따른다. 이미 켜져 있으면(시험) 그대로 둔다.
+5. **로깅**: 섹션 `logging`(`level`, `EnvFilter` 지시문, 기본 `info`)으로 `tracing-subscriber`의 fmt 구독자를 켠다. 섹션 `host`와 `logging`은 모르는 키를 거부한다(앱의 키를 둘 수 없다). 레벨이 없는 낱말(`warning`)과 빈 값은 거부한다. `EnvFilter`는 이를 대상 이름으로 보아 `ERROR`까지 꺼진 채 시작하게 하기 때문이다. 터미널일 때만 색을 쓰고 `NO_COLOR`를 따른다. 이미 켜져 있으면(시험) 그대로 둔다.
    - 출력은 기본 표준 출력이다. `.log_writer(writer)`로 바꾸면 그 writer로 색 없이 쓴다. 파일과 돌려 쓰기는 앱이 고른 라이브러리가 맡는다. 서비스로 도는 앱과 컨테이너로 도는 앱이 다르므로 호스트는 돌려 쓰기 정책을 정하지 않는다.
    - 경로·크기 한도·남길 개수를 설정에서 고르려면 `.log_writer_from(|cx| { let o: 앱옵션 = cx.options()?; Ok(writer) })`를 쓴다. 설정 계층을 다 읽은 뒤 등록 단계 전에 한 번 부르고, `Err`면 시작을 거부한다.
    - `tracing_appender::non_blocking`처럼 guard를 주는 writer는 `.log_writer_with_guard(|cx| Ok(non_blocking(file)))`로 넘긴다. 호스트가 guard를 쥐고 있다가 `run`이 마지막 기록("application stopped")을 남긴 뒤에 버린다. 버린 뒤 `main`이 남기는 기록은 그 writer로 가지 않는다. 그것까지 남겨야 하면 `.log_writer_from`으로 writer만 넘기고 guard는 `main`이 쥔다.

@@ -285,7 +285,7 @@ impl HostBuilder {
     }
 
     /// 로깅 구독자를 켤지(기본 켬). 시험이 자기 구독자를 쓸 때 끈다. 끄면 `logging.level`의 지시문을
-    /// 쓰지 않으므로 검사하지도 않는다.
+    /// 쓰지 않으므로 검사하지도 않는다. 섹션 `logging`의 모르는 키는 꺼도 거부한다.
     #[must_use]
     pub fn logging(mut self, enabled: bool) -> Self {
         self.logging = enabled;

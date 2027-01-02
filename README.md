@@ -149,12 +149,15 @@ error: bad options in section `tick`: interval_ms must be at least 1
 
 아래처럼 틀린 설정은 조용히 넘기지 않고 시작을 거부한다(종료 코드 2).
 
-- `logging.level`이 비었거나(`.logging(false)`면 이 키를 검사하지 않는다) 레벨이 없는 낱말이 있다(`warning`, `my_app`). 한 모듈을 모두 켜려면 `info,my_app=trace`라고 적는다. 기본 레벨(`info`) 없이 `my_app=trace`만 적으면 호스트의 `ERROR`를 포함해 나머지 기록이 모두 꺼진다. `[span]` 지시문은 레벨이 없어도 된다.
-- `host.shutdown_timeout_secs`가 정수가 아니다.
+- 섹션 `host`와 `logging`에 위의 표에 없는 키가 있다(`host.name`, `logging.file`). 두 섹션에는 앱의 키를 둘 수 없고, `.logging(false)`여도 같다.
+- `logging.level`이 비었거나(`.logging(false)`면 지시문은 검사하지 않는다) 레벨이 없는 낱말이 있다(`warning`, `my_app`). 한 모듈을 모두 켜려면 `info,my_app=trace`라고 적는다. 기본 레벨(`info`) 없이 `my_app=trace`만 적으면 호스트의 `ERROR`를 포함해 나머지 기록이 모두 꺼진다. `[span]` 지시문은 레벨이 없어도 된다.
+- `host.shutdown_timeout_secs`가 1~300의 정수가 아니다.
 - 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
 - 환경 이름이 비었거나 앞뒤에 공백이 있다. 또는 환경 이름을 읽지 않는 곳에 적었다: `APP__ENVIRONMENT`(밑줄은 하나다), 파일의 `"environment"`, `.default_value("environment", ..)`.
-- `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이 아니다. 대소문자만 다른 이름의 파일만 있다(Linux의 `appsettings.production.json`). 또는 `.content_root(폴더)`로 준 폴더가 없다.
+- `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이나 JSON이 아니다. 대소문자만 다른 이름의 파일만 있다(Linux의 `appsettings.production.json`). 또는 `.content_root(폴더)`로 준 폴더가 없다.
 - 파일의 한 객체에 같은 키를 두 번 적었다.
+- 명령줄 인자가 `--섹션.키=값`이나 `--섹션.키 값` 모양이 아니다(`serve`, 값이 없는 `--verbose`). 또는 명령줄이나 `.default_value`의 키를 키로 읽을 수 없다(`--a.=1`).
+- 환경 변수 `APP__..`의 이름이나 값, 또는 `APP_ENVIRONMENT`의 값이 유니코드가 아니다.
 - 환경 변수 `APP__..`의 나머지를 키로 읽을 수 없다(`APP__TICK__INTERVAL_MS__`). 또는 두 환경 변수가 같은 키를 뜻한다(`APP__A__B`와 `APP__A.B`).
 - 키의 배열 자리를 `[0]`처럼 적지 않았다(`[00]`, `[-1]`).
 - 한 파일 안에서, 환경 변수끼리, 또는 명령줄끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`).
