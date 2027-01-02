@@ -22,6 +22,10 @@ use crate::service::Services;
 ///
 /// 섹션이 없으면 빈 묶음에서 읽으므로 필드에 `#[serde(default)]`를 두면 기본값이 된다.
 /// [`HostContext::options`]가 묶은 뒤 바로 `validate`를 부르고, 틀리면 시작을 거부한다.
+///
+/// 필드 이름도 소문자 snake_case로 둔다. 기본값·환경 변수·명령줄의 키는 소문자로 바뀌므로,
+/// `rename_all = "camelCase"` 같은 필드는 파일로만 줄 수 있고 다른 계층의 값은 닿지 않는다.
+/// `#[serde(deny_unknown_fields)]`를 두면 그런 값과 오타를 조용히 넘기지 않고 거부한다.
 pub trait Options: DeserializeOwned {
     /// 설정 섹션 이름(소문자 snake_case). 예: `app`.
     const SECTION: &'static str;
@@ -584,7 +588,10 @@ fn layered_config(
                 reject_overlap(file.collect().map_err(config_error)?.into_keys())?;
                 Ok(Some(file))
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            // 대상이 없는 링크도 `NotFound`다. 링크가 있으면 파일을 둔 것으로 본다.
+            Err(e) if e.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err() => {
+                Ok(None)
+            }
             Err(e) => Err(HostError::Config(format!(
                 "cannot read {}: {e}",
                 path.display()

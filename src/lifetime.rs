@@ -107,7 +107,12 @@ impl Host {
         self.shutdown_timeout
     }
 
-    /// 종료 신호([`crate::shutdown_signal`])까지 돈다.
+    /// 종료 신호([`crate::shutdown_signal`])까지 돈다. 나머지는 [`Host::run_until`]과 같다.
+    ///
+    /// # Panics
+    ///
+    /// tokio 런타임에 시간과 입출력 드라이버가 켜져 있지 않으면 panic한다. 런타임을 직접 만들면
+    /// `enable_all()`을 부른다(`#[tokio::main]`은 켠다).
     pub async fn run(self) -> Result<(), HostError> {
         self.run_until(crate::shutdown_signal()).await
     }
@@ -117,7 +122,9 @@ impl Host {
     /// 1. 등록 순서대로 `start`. 하나라도 실패하면 시작한 것을 역순으로 멈추고 `Err`(실패한 서비스의
     ///    `stop`은 부르지 않는다).
     ///    시작하는 동안에도 2의 셋을 듣는다. 먼저 오면 시작 중이던 서비스의 `start`를 버리고 3으로
-    ///    간다. 그 서비스도 `stop`을 부른다(시작 중 잡은 것을 놓게).
+    ///    간다. 그 서비스도 `stop`을 부른다(시작 중 잡은 것을 놓게). 다만 기다림 없이 바로 끝나는
+    ///    `start`([`crate::background`] 등)는 끊지 않는다. 그런 서비스만 이어지면 신호나 실패가 이미
+    ///    왔어도 차례로 시작하고 나서 멈춘다. [`Lifetime`]의 멈춤 요청은 서비스 사이마다 본다.
     ///    시작 중 종료 코드를 정하는 약속: `start`에서 `cx.lifetime().stop_with(까닭, 코드)`를 부르고
     ///    `Ok`를 돌려준다. 뒤 서비스는 시작하지 않고, `run`은 `Ok`, [`Lifetime::exit_code`]는 그 코드다.
     ///    코드를 정하지 않고 `Err`를 돌려주면 `HostError::Start`가 원인을 `source`로 실어 실행 파일이 원인
@@ -132,6 +139,11 @@ impl Host {
     ///
     /// 돌려준 미래값을 끝나기 전에 버리면(`timeout`, `select!`) 모든 서비스의 멈춤 토큰만 취소한다.
     /// `stop`은 부르지 않고 띄운 일도 기다리지 않는다.
+    ///
+    /// # Panics
+    ///
+    /// tokio 런타임에 시간 드라이버가 켜져 있지 않으면 멈출 때 panic한다(`enable_all()`이나
+    /// `enable_time()`으로 켠다).
     pub async fn run_until(
         mut self,
         shutdown: impl Future<Output = ()> + Send,

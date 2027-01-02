@@ -116,9 +116,10 @@ error: bad options in section `tick`: interval_ms must be at least 1
 
 나중에 등록한 서비스부터 하나씩 멈춘다. 서비스의 멈춤 토큰(`stopping`)은 자기 차례에 취소되고, 그 서비스의 `stop`이 끝나야 다음 서비스의 차례가 온다. 그래서 큐 배달을 요청 수신보다 먼저 등록하면, 수신이 마지막 요청을 마칠 때까지 배달이 일하고, 그 뒤 남은 것을 비우고 끝난다.
 
-- 멈추는 시간은 서비스별로 더해진다. 한 서비스가 전체 유예(`host.shutdown_timeout_secs`)를 다 쓰지 않게, 오래 걸릴 수 있는 서비스는 `services.add_with(서비스, ServiceOptions::default().stop_timeout(..))`로 마감을 정한다.
+- 멈추는 시간은 서비스별로 더해진다. 한 서비스가 전체 유예(`host.shutdown_timeout_secs`)를 다 써서 앞 서비스의 차례를 막지 않게, 오래 걸릴 수 있는 서비스는 `services.add_with(서비스, ServiceOptions::default().stop_timeout(..))`로 마감을 정한다.
 - 전체 유예가 다 되면 순서를 지키지 않고 남은 서비스를 한꺼번에 멈추며, 1초 더 기다린 뒤 돌아온다.
 - `StartContext::spawn`으로 직접 띄운 일은 그 서비스의 `stop`이 기다려야 순서가 지켜진다. `host::background`는 스스로 기다린다.
+- `stop_timeout`이 지나면 1초 더 기다린 뒤 다음 서비스의 차례로 넘어가지만, 끝나지 않은 일을 버리지는 않는다. 그 일이 끝내 안 끝나면 `run`은 전체 유예까지 기다린 뒤 돌아온다.
 
 ## 설정
 
@@ -134,6 +135,8 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - 환경 이름은 `--environment=이름`이나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다.
 - 환경 변수의 머리 `APP`은 `.env_prefix("이름")`으로 바꾼다.
 - 비밀값은 파일 대신 환경 변수로 준다.
+- 옵션의 섹션과 필드 이름은 소문자 snake_case로 둔다. 1·4·5의 키는 소문자로 바뀌므로 `maxItems` 같은 필드에는 닿지 않는다. 위의 예처럼 `deny_unknown_fields`를 두면 그런 값을 거부한다.
+- 명령줄을 넘기는 `std::env::args()`는 유니코드가 아닌 인자가 있으면 panic한다(종료 코드 101).
 
 호스트가 스스로 읽는 키는 둘이다.
 
@@ -148,7 +151,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - `host.shutdown_timeout_secs`가 정수가 아니다.
 - 파일의 섹션 이름이 대소문자만 다르다(`logging` 대신 `"Logging"`).
 - 환경 이름이 비었거나 앞뒤에 공백이 있다. 또는 `APP__ENVIRONMENT`라고 적었다(밑줄은 하나다).
-- `appsettings*.json`이 있지만 읽을 수 없거나 UTF-8이 아니다. 또는 `.content_root(폴더)`로 준 폴더가 없다.
+- `appsettings*.json`이 있지만 읽을 수 없거나(대상이 없는 링크 포함) UTF-8이 아니다. 또는 `.content_root(폴더)`로 준 폴더가 없다.
 - 한 파일 안에서, 환경 변수끼리, 또는 명령줄끼리 한 키를 값, 섹션, 배열 가운데 둘 이상으로 적었다(`--a=1 --a.b=2`).
 
 기록은 표준 출력으로 나간다. 터미널이면 색을 쓰고, 환경 변수 `NO_COLOR`가 있으면 쓰지 않는다. 파일로 보내려면 `log_writer`, `log_writer_from`, `log_writer_with_guard` 가운데 하나를 쓴다.
@@ -167,7 +170,7 @@ error: bad options in section `tick`: interval_ms must be at least 1
 - 서비스의 `stop`이 `Err`를 돌려주거나 유예 안에 끝나지 않은 것은 `warn`으로만 남고 종료 코드를 바꾸지 않는다.
 - 등록·시작·띄운 일의 실패는 `HostError`의 글에 원인이 나오지 않는다. 위의 예처럼 `source` 사슬까지 찍는다.
 - 종료 신호로 멈추는 동안 신호가 또 오면(두 번째 Ctrl+C 등) Windows는 남은 멈춤을 기다리지 않고 프로세스를 끝내고, Unix는 무시한다. `stop_with`나 실패로 멈추는 동안 온 신호는 어디서나 무시하고 유예 안에서 마저 멈춘다. Unix에서 바로 끝내려면 SIGKILL을 보낸다.
-- `run`이 돌아온 뒤에도 tokio 런타임은 `spawn_blocking`으로 띄운 일(`tokio::io::stdin()`의 읽기 포함)이 끝나기를 기다린다. 그런 일이 있는 앱은 런타임을 직접 만들고 `Runtime::shutdown_timeout`으로 끝낸다.
+- `run`이 돌아온 뒤에도 tokio 런타임은 `spawn_blocking`으로 띄운 일(`tokio::io::stdin()`의 읽기 포함)이 끝나기를 기다린다. 그런 일이 있는 앱은 런타임을 직접 만들고(`enable_all()`이 필요하다) `Runtime::shutdown_timeout`으로 끝낸다.
 
 이 버전에서 알려진 문제는 [CHANGELOG](CHANGELOG.md)에 있다.
 

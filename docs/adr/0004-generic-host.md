@@ -52,7 +52,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
    .default_value(..) → <content_root>/appsettings.json → appsettings.<환경>.json → 환경 변수 APP__섹션__키 → 명령줄 --섹션.키=값
    ```
 
-   - 파일은 없어도 된다. 있는데 읽지 못하거나 UTF-8이 아니거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
+   - 파일은 없어도 된다. 있는데 읽지 못하거나(대상이 없는 링크 포함) UTF-8이 아니거나, `.content_root(폴더)`로 준 폴더가 없으면 시작을 거부한다.
    - 키는 소문자 snake_case이고, 환경 변수·명령줄 키는 소문자로 바꿔 맞춘다. 파일의 섹션 이름이 대소문자만 다르면 무시하지 않고 시작을 거부한다. 한 계층에서 `a`와 `a.b`, `a[0]` 가운데 둘 이상을 함께 적은 것도 거부한다(`config`가 해시 순서로 쌓아 실행마다 달라진다).
    - 환경 이름은 `--environment=`나 `APP_ENVIRONMENT`에서 읽고, 없으면 `Production`이다. 비었거나 앞뒤에 공백이 있으면, 또는 `APP__ENVIRONMENT`라고 적으면 시작을 거부한다. 환경 변수 이름(`APP_ENVIRONMENT`, `APP__섹션__키`)은 대소문자를 가리지 않고, 대소문자만 다른 이름이 둘 다 있으면(Linux) 대문자 쪽이 이긴다. `APP__섹션__키`의 이름이나 값, `APP_ENVIRONMENT`의 값이 유니코드가 아니면 이름을 어느 철자로 적었든 시작을 거부한다(다른 환경 변수는 보지 않는다). `development`처럼 잘 알려진 이름(`Development`·`Staging`·`Production`)은 대소문자와 상관없이 파일 이름 철자로 맞춘다(대소문자를 가리는 파일 시스템에서 `appsettings.Development.json`을 놓치지 않게).
    - 옵션은 `trait Options: DeserializeOwned { const SECTION; fn validate(&self) -> Result<(), String> }`다. `cx.options::<T>()`가 묶고 검증한다.
@@ -74,6 +74,7 @@ crates.io에서 2026-12-13에 본 후보는 `config` 0.15.27, `figment` 0.10.19,
 | 시작 순서대로 시작, 역순 멈춤 | 같음 | 옮김 |
 | `HostOptions.ShutdownTimeout`(기본 30초) | `host.shutdown_timeout_secs`(기본 10초) | 옮김. 기본값만 다르다 |
 | `IHostApplicationLifetime`(Started/Stopping/Stopped, `StopApplication`) | `Lifetime`(`stop_application`), 없음 | Started/Stopping/Stopped 알림은 버림. 로그 줄로 충분하다. `StartContext::stopping`은 호스트 전체가 아니라 그 서비스의 차례를 알린다 |
+| `ConsoleLifetime`의 신호(SIGINT, SIGTERM, SIGQUIT) | `shutdown_signal`(Ctrl+C, SIGTERM, Windows 콘솔 신호) | 옮김. SIGQUIT은 버림. 코어 덤프를 남기고 바로 끝내는 OS 기본 동작을 둔다 |
 | `IConfiguration` 계층(appsettings.json → .{Env}.json → 환경 변수 → 명령줄) | 같은 순서, `config` 크레이트 | 옮김. 사용자 비밀(user secrets)·Key Vault는 버림 |
 | `IHostEnvironment.EnvironmentName`, `DOTNET_ENVIRONMENT` | `Environment`, `APP_ENVIRONMENT`/`--environment` | 옮김 |
 | `IOptions<T>` + `ValidateOnStart` | `Options` 트레이트 + `cx.options::<T>()`(등록 단계에서 바로 검증) | 옮김. 다시 읽기(`IOptionsMonitor`)는 버림. 설정이 바뀌면 다시 띄운다 |
